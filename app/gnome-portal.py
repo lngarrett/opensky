@@ -32,6 +32,9 @@ BUTTONS = {"left": 0x110, "right": 0x111}
 CONTROL = {"\n": 0xFF0D, "\t": 0xFF09}
 SHIFT, INSERT = 0xFFE1, 0xFF63
 INPUT_SOURCES = "org.gnome.desktop.input-sources"
+KDE_KEYBOARD = "org.kde.keyboard"
+KDE_LAYOUTS_PATH = "/Layouts"
+KDE_LAYOUTS_IFACE = "org.kde.KeyboardLayouts"
 LAYOUT_ERROR = "Unknown keyboard layout"
 V = GLib.Variant
 
@@ -45,6 +48,8 @@ class Names(ctypes.Structure):
 
 def layout_keys(layout, variant=""):
     """Map each character a layout types, with or without Shift, to its key."""
+    if not layout or not layout.strip():
+        return {}
     xkb = ctypes.CDLL("libxkbcommon.so.0")
     pointer, number = ctypes.c_void_p, ctypes.c_uint32
     for name, result, *args in (
@@ -73,7 +78,8 @@ def layout_keys(layout, variant=""):
     found = {}
     if keymap:
         first = xkb.xkb_keymap_min_keycode(keymap)
-        last = xkb.xkb_keymap_max_keycode(keymap)
+        # Skip extended remote-control keycodes (> 255, e.g. KEY_EURO/KEY_NUMERIC_*).
+        last = min(xkb.xkb_keymap_max_keycode(keymap), 255)
         symbols = ctypes.POINTER(number)()
         for level in (0, 1):
             for code in range(first, last + 1):
@@ -91,16 +97,100 @@ def layout_keys(layout, variant=""):
     return found
 
 
-class Keyboard:
-    """GNOME ignores a key that the active layout doesn't have, without an error."""
+def is_plasma():
+    return "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
 
-    def __init__(self):
+
+def read_kconfig_layout(path):
+    """Read the [Layout] or [Layout][$i] section of KDE's kxkbrc."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except (OSError, UnicodeDecodeError):
+        raise RuntimeError(LAYOUT_ERROR)
+    sections = {}
+    current = None
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            sections.setdefault(current, {})
+            continue
+        if current is None or "=" not in line:
+            raise RuntimeError(LAYOUT_ERROR)
+        key, value = line.split("=", 1)
+        # Strip KConfig immutability markers such as [$i] from keys.
+        key = key.split("[$", 1)[0].strip()
+        sections[current][key] = value.strip()
+    for name in ("Layout", "Layout][$i"):
+        if name in sections:
+            return sections[name]
+    return None
+
+
+def env_plasma_variant(layout):
+    """Honor XKB_DEFAULT_VARIANT when kxkbrc is absent or disabled for a single layout."""
+    variant = os.environ.get("XKB_DEFAULT_VARIANT", "").strip()
+    if not variant:
+        return ""
+    if "," in variant:
+        raise RuntimeError(LAYOUT_ERROR)
+    env_layout = os.environ.get("XKB_DEFAULT_LAYOUT", "").strip()
+    if env_layout and env_layout != layout:
+        raise RuntimeError(LAYOUT_ERROR)
+    return variant
+
+
+def plasma_variant(layouts, index):
+    """Read and reconcile the XKB variant for layouts[index] from KDE's kxkbrc."""
+    layout = layouts[index]
+    duplicate = layouts.count(layout) > 1
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    home = xdg if os.path.isabs(xdg) else os.path.expanduser("~/.config")
+    path = os.path.join(home, "kxkbrc")
+    if not os.path.exists(path):
+        if duplicate:
+            raise RuntimeError(LAYOUT_ERROR)
+        return env_plasma_variant(layout)
+    section = read_kconfig_layout(path)
+    if section is None or section.get("Use", "").strip().lower() == "false":
+        if duplicate:
+            raise RuntimeError(LAYOUT_ERROR)
+        return env_plasma_variant(layout)
+    raw_names = section.get("LayoutList", "").strip()
+    raw_variants = section.get("VariantList", "")
+    if not raw_names:
+        if raw_variants.strip() or duplicate:
+            raise RuntimeError(LAYOUT_ERROR)
+        return env_plasma_variant(layout)
+    names = [item.strip() for item in raw_names.split(",")]
+    if names != layouts:
+        raise RuntimeError(LAYOUT_ERROR)
+    if not raw_variants.strip():
+        if duplicate:
+            raise RuntimeError(LAYOUT_ERROR)
+        return ""
+    variants = [item.strip() for item in raw_variants.split(",")]
+    if len(variants) != len(names):
+        raise RuntimeError(LAYOUT_ERROR)
+    return variants[index]
+
+
+class Keyboard:
+    """GNOME and Plasma ignore a key that the active layout doesn't have, without an error."""
+
+    def __init__(self, bus=None):
+        self.bus = bus
+        self.plasma = is_plasma()
         # GSettings aborts the helper if the schema or a requested key is missing.
-        source = Gio.SettingsSchemaSource.get_default()
-        schema = source.lookup(INPUT_SOURCES, True) if source else None
         self.settings = None
-        if schema and schema.has_key("sources") and schema.has_key("mru-sources"):
-            self.settings = Gio.Settings.new(INPUT_SOURCES)
+        if not self.plasma:
+            source = Gio.SettingsSchemaSource.get_default()
+            schema = source.lookup(INPUT_SOURCES, True) if source else None
+            if schema and schema.has_key("sources") and schema.has_key("mru-sources"):
+                self.settings = Gio.Settings.new(INPUT_SOURCES)
         self.layouts = {}
 
     def layout(self, name):
@@ -108,7 +198,44 @@ class Keyboard:
             self.layouts[name] = layout_keys(*name.split("+", 1))
         return self.layouts[name]
 
+    def plasma_layout(self):
+        if self.bus is None:
+            raise RuntimeError(LAYOUT_ERROR)
+
+        def call(method):
+            return self.bus.call_sync(
+                KDE_KEYBOARD,
+                KDE_LAYOUTS_PATH,
+                KDE_LAYOUTS_IFACE,
+                method,
+                None,
+                None,
+                0,
+                1000,
+                None,
+            ).unpack()[0]
+
+        try:
+            index = call("getLayout")
+            entries = call("getLayoutsList")
+            if type(index) is not int or not (0 <= index < len(entries)):
+                raise RuntimeError(LAYOUT_ERROR)
+            layouts = [str(entry[0]).strip() if entry else "" for entry in entries]
+        except (GLib.Error, TypeError, IndexError):
+            raise RuntimeError(LAYOUT_ERROR)
+        name = layouts[index]
+        if not name:
+            raise RuntimeError(LAYOUT_ERROR)
+        variant = plasma_variant(layouts, index)
+        return f"{name}+{variant}" if variant else name
+
     def active(self):
+        if self.plasma:
+            name = self.plasma_layout()
+            keys = self.layout(name)
+            if not keys:
+                raise RuntimeError(LAYOUT_ERROR)
+            return keys
         if self.settings is None:
             raise RuntimeError(LAYOUT_ERROR)
         recent = self.settings.get_value("mru-sources").unpack()
@@ -203,7 +330,7 @@ class Desktop:
         self.emit = emit
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.activity = Activity()
-        self.keyboard = Keyboard()
+        self.keyboard = Keyboard(self.bus)
         self.session = self.pipeline = self.sample = None
         self.cursor = self.target = self.pending_move = None
         self.observed = self.requested = 0

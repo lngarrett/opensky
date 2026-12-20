@@ -1,16 +1,24 @@
 """Exercise the actual portal callbacks without a desktop session or physical input."""
+import os
 import runpy
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 gi = Mock()
+class FakeGLibError(Exception):
+    pass
+gi.repository.GLib.Error = FakeGLibError
 with patch.dict("sys.modules", {"gi": gi, "gi.repository": gi.repository}):
     portal = runpy.run_path(str(Path(__file__).parents[1] / "app/gnome-portal.py"))
 
 
 class KeyboardTest(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
         self.desktop = portal["Desktop"](Mock(), Mock())
         self.desktop.notify = Mock()
         self.settings = self.desktop.keyboard.settings = Mock()
@@ -95,8 +103,188 @@ class KeyboardTest(unittest.TestCase):
         self.desktop.notify.assert_not_called()
 
 
+class PlasmaKeyboardTest(unittest.TestCase):
+    def setUp(self):
+        self.maps = {
+            ("us", ""): {"a": (97, 30), "c": (99, 46)},
+            ("us", "dvorak"): {"a": (97, 30), "o": (111, 31)},
+            ("us", "intl"): {"a": (97, 30), "á": (0xE1, 30)},
+            ("de", ""): {"a": (97, 30), "ß": (0xDF, 12)},
+            ("de", "nodeadkeys"): {"ß": (0xDF, 12)},
+            ("ir", ""): {"س": (0x5D3, 31)},
+        }
+        layouts = patch.dict(
+            portal["Keyboard"].layout.__globals__,
+            {"layout_keys": lambda name, variant="": self.maps.get((name, variant), {})},
+        )
+        layouts.start()
+        self.addCleanup(layouts.stop)
+
+    def make_bus(self, index=0, layouts=None, error=None):
+        bus = Mock()
+        entries = [("us", "us", "English (US)")] if layouts is None else layouts
+
+        def call_sync(dest, path, iface, method, *_args):
+            self.assertEqual((dest, path, iface), ("org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts"))
+            if error is not None:
+                raise error
+            if method == "getLayout":
+                return Mock(unpack=lambda: (index,))
+            if method == "getLayoutsList":
+                return Mock(unpack=lambda: (entries,))
+            raise AssertionError(method)
+
+        bus.call_sync.side_effect = call_sync
+        return bus
+
+    def make_desktop(self, bus, config_home, extra_env=None):
+        env = {
+            "XDG_CURRENT_DESKTOP": "KDE",
+            "XDG_CONFIG_HOME": config_home,
+            "XKB_DEFAULT_LAYOUT": "",
+            "XKB_DEFAULT_VARIANT": "",
+        }
+        if extra_env:
+            env.update(extra_env)
+        with patch.dict(os.environ, env, clear=False):
+            desktop = portal["Desktop"](Mock(), Mock())
+            desktop.notify = Mock()
+            desktop.keyboard = portal["Keyboard"](bus)
+            return desktop
+
+    def assert_paused(self, desktop, config_home, extra_env=None):
+        env = {
+            "XDG_CURRENT_DESKTOP": "KDE",
+            "XDG_CONFIG_HOME": config_home,
+            "XKB_DEFAULT_LAYOUT": "",
+            "XKB_DEFAULT_VARIANT": "",
+        }
+        if extra_env:
+            env.update(extra_env)
+        with patch.dict(os.environ, env, clear=False):
+            for send, message in (
+                (desktop.typable, {"text": "a"}),
+                (desktop.type, {"text": "a"}),
+                (desktop.press, {"keys": [0xFFE3, "c"]}),
+                (desktop.paste, {}),
+            ):
+                with self.subTest(operation=send.__name__):
+                    with self.assertRaisesRegex(RuntimeError, "^Unknown keyboard layout$"):
+                        send(message)
+                    desktop.notify.assert_not_called()
+
+    def test_plasma_skips_gnome_gsettings_even_when_installed(self):
+        with tempfile.TemporaryDirectory() as home:
+            gio = portal["Gio"]
+            with patch.object(gio.Settings, "new") as new:
+                desktop = self.make_desktop(self.make_bus(), home)
+                new.assert_not_called()
+            self.assertIsNone(desktop.keyboard.settings)
+            self.assertTrue(desktop.keyboard.plasma)
+
+    def test_plasma_reads_active_layout_and_kxkbrc_variants(self):
+        with tempfile.TemporaryDirectory() as home:
+            kxkbrc = Path(home) / "kxkbrc"
+            kxkbrc.write_text("[Layout]\nUse=true\nLayoutList=us,de\nVariantList=,nodeadkeys\n", encoding="utf-8")
+            bus = self.make_bus(index=1, layouts=[("us", "us", "US"), ("de", "de", "German")])
+            desktop = self.make_desktop(bus, home)
+            with patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE", "XDG_CONFIG_HOME": home}, clear=False):
+                desktop.type({"text": "ß"})
+                self.assertEqual(desktop.notify.call_args_list[0].args[2:], (0xDF, 1))
+                # Duplicate layout names reconciled via VariantList
+                kxkbrc.write_text("[Layout][$i]\nUse=true\nLayoutList=us,us\nVariantList=dvorak,intl\n", encoding="utf-8")
+                desktop.keyboard = portal["Keyboard"](
+                    self.make_bus(index=1, layouts=[("us", "dvorak", "US Dvorak"), ("us", "intl", "US Intl")])
+                )
+                desktop.notify.reset_mock()
+                desktop.type({"text": "á"})
+                self.assertEqual(desktop.notify.call_args_list[0].args[2:], (0xE1, 1))
+
+    def test_plasma_use_false_ignores_stale_variants_for_unique_layout(self):
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "kxkbrc").write_text(
+                "[Layout]\nUse=false\nLayoutList=de\nVariantList=nodeadkeys\n",
+                encoding="utf-8",
+            )
+            bus = self.make_bus(index=0, layouts=[("de", "de", "German")])
+            desktop = self.make_desktop(bus, home)
+            with patch.dict(
+                os.environ,
+                {
+                    "XDG_CURRENT_DESKTOP": "KDE",
+                    "XDG_CONFIG_HOME": home,
+                    "XKB_DEFAULT_LAYOUT": "",
+                    "XKB_DEFAULT_VARIANT": "",
+                },
+                clear=False,
+            ):
+                self.assertEqual(desktop.keyboard.plasma_layout(), "de")
+                desktop.type({"text": "a"})
+                self.assertEqual(desktop.notify.call_args_list[0].args[2:], (97, 1))
+
+    def test_plasma_honors_xkb_default_variant_when_kxkbrc_absent_and_rejects_conflicts(self):
+        with tempfile.TemporaryDirectory() as home:
+            bus = self.make_bus(index=0, layouts=[("us", "us", "US")])
+            env = {
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "XDG_CONFIG_HOME": home,
+                "XKB_DEFAULT_LAYOUT": "us",
+                "XKB_DEFAULT_VARIANT": "dvorak",
+            }
+            desktop = self.make_desktop(bus, home, env)
+            with patch.dict(os.environ, env, clear=False):
+                self.assertEqual(desktop.keyboard.plasma_layout(), "us+dvorak")
+                desktop.type({"text": "o"})
+                self.assertEqual(desktop.notify.call_args_list[0].args[2:], (111, 1))
+            # Conflicting XKB_DEFAULT_LAYOUT or multi-variant list fails closed.
+            for bad in (
+                {"XKB_DEFAULT_LAYOUT": "de", "XKB_DEFAULT_VARIANT": "dvorak"},
+                {"XKB_DEFAULT_LAYOUT": "us", "XKB_DEFAULT_VARIANT": "dvorak,intl"},
+            ):
+                desktop.notify.reset_mock()
+                self.assert_paused(desktop, home, bad)
+
+    def test_plasma_non_latin_shortcut_uses_us_keycode(self):
+        with tempfile.TemporaryDirectory() as home:
+            bus = self.make_bus(index=0, layouts=[("ir", "ir", "Persian")])
+            desktop = self.make_desktop(bus, home)
+            with patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE", "XDG_CONFIG_HOME": home}, clear=False):
+                desktop.press({"keys": [0xFFE3, "c"]})
+                desktop.notify.assert_any_call("NotifyKeyboardKeycode", "(oa{sv}iu)", 46, 1)
+
+    def test_plasma_conflicting_ambiguous_or_unavailable_layouts_fail_closed(self):
+        cases = [
+            ("dbus error", self.make_bus(error=FakeGLibError("org.kde.keyboard unavailable")), None),
+            ("bool index", self.make_bus(index=True, layouts=[("us", "us", "US"), ("de", "de", "DE")]), None),
+            ("malformed entry", self.make_bus(index=0, layouts=[123]), None),
+            ("empty list", self.make_bus(index=0, layouts=[]), None),
+            ("out of range", self.make_bus(index=2, layouts=[("de", "de", "German")]), None),
+            ("empty name", self.make_bus(index=0, layouts=[("", "", "")]), None),
+            ("unknown xkb layout", self.make_bus(index=0, layouts=[("zz_unknown", "zz", "Unknown")]), None),
+            ("conflicting order", self.make_bus(index=0, layouts=[("us", "us", "US"), ("de", "de", "DE")]),
+             "[Layout]\nUse=true\nLayoutList=de,us\nVariantList=nodeadkeys,\n"),
+            ("mismatched variant count", self.make_bus(index=0, layouts=[("us", "us", "US"), ("de", "de", "DE")]),
+             "[Layout]\nUse=true\nLayoutList=us,de\nVariantList=nodeadkeys\n"),
+            ("duplicate without kxkbrc", self.make_bus(index=0, layouts=[("us", "u1", "US 1"), ("us", "u2", "US 2")]), None),
+            ("duplicate with Use=false", self.make_bus(index=0, layouts=[("us", "u1", "US 1"), ("us", "u2", "US 2")]),
+             "[Layout]\nUse=false\nLayoutList=us,us\nVariantList=dvorak,intl\n"),
+            ("corrupt kxkbrc", self.make_bus(index=0, layouts=[("us", "us", "US")]), b"\xff\xfeinvalid"),
+        ]
+        for label, bus, content in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as home:
+                if isinstance(content, str):
+                    (Path(home) / "kxkbrc").write_text(content, encoding="utf-8")
+                elif isinstance(content, bytes):
+                    (Path(home) / "kxkbrc").write_bytes(content)
+                desktop = self.make_desktop(bus, home)
+                self.assert_paused(desktop, home)
+
+
 class FrameTest(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
         self.desktop = portal["Desktop"](Mock(), Mock())
         self.desktop.origin = (0, 0)
         self.desktop.size = (2, 1)
@@ -131,6 +319,9 @@ class FrameTest(unittest.TestCase):
 
 class PointerCase(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
         self.desktop = d = portal["Desktop"](Mock(), Mock())
         d.origin, d.size = (0, 0), (800, 600)
         self.pixels = d.size
