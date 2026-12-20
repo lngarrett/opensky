@@ -9,6 +9,7 @@ open. Nothing here needs root, a uinput device or a shell extension.
 import ctypes
 import json
 import os
+import select
 import sys
 import time
 
@@ -36,6 +37,11 @@ KDE_KEYBOARD = "org.kde.keyboard"
 KDE_LAYOUTS_PATH = "/Layouts"
 KDE_LAYOUTS_IFACE = "org.kde.KeyboardLayouts"
 LAYOUT_ERROR = "Unknown keyboard layout"
+TAKEOVER_ERROR = "Paused · You took control"
+IDLE_SYNC_TIMEOUT = 0.08
+# Coprime inter-character delays (~10 ms avg) prevent a human key press and
+# release from phase-locking into consecutive KWin idle-detector ticks.
+TYPE_PACE_MS = (7, 11, 13)
 V = GLib.Variant
 
 
@@ -320,8 +326,368 @@ class Activity:
                 self.touched = max(self.pending, latest)
             self.pending = None
 
+    def note(self, now, latest):
+        """Record an already-attributed external input timestamp (e.g. PlasmaIdle)."""
+        if latest > 0 and latest > self.quiet:
+            if self.pending is None and latest > self.touched + self.MARGIN:
+                self.pending = latest
+        if self.pending is not None and now - self.pending >= self.WAIT:
+            if self.moved < self.pending - self.WAIT:
+                self.touched = max(self.pending, latest)
+            self.pending = None
+
     def active(self, now):
         return self.touched > 0 and now - self.touched < self.RECENT
+
+
+class SeatTracker:
+    """Credit-counted tracker for zero-ms ext_idle_notifier_v1 v2 seat events.
+
+    Every portal Notify* event triggers one (resumed, idled) cycle on KWin.
+    Tracking a single in-flight credit per synchronized send separates our
+    injected input from any concurrent human keystroke during continuous
+    typing and while media idle inhibitors are active.
+    """
+
+    def __init__(self):
+        self.credits = 0
+        self.idled = True
+        self.quiet_until = 0.0
+        self.last_seat_event = -1.0
+        self.last_unexpected = -1.0
+        self.watching_input = False
+        self.took_over = False
+
+    def settle(self, now, seconds):
+        self.quiet_until = now + seconds
+        self.last_unexpected = -1.0
+        self.took_over = False
+
+    def on_idled(self):
+        self.idled = True
+
+    def resumed(self, now):
+        self.idled = False
+        self.last_seat_event = now
+        if now <= self.quiet_until:
+            return
+        if self.credits > 0:
+            self.credits -= 1
+            return
+        self.last_unexpected = now
+        if self.watching_input:
+            self.took_over = True
+
+
+class _WlMessage(ctypes.Structure):
+    pass
+
+
+class _WlInterface(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("version", ctypes.c_int),
+        ("method_count", ctypes.c_int),
+        ("methods", ctypes.POINTER(_WlMessage)),
+        ("event_count", ctypes.c_int),
+        ("events", ctypes.POINTER(_WlMessage)),
+    ]
+
+
+_WlMessage._fields_ = [
+    ("name", ctypes.c_char_p),
+    ("signature", ctypes.c_char_p),
+    ("types", ctypes.POINTER(ctypes.POINTER(_WlInterface))),
+]
+
+
+class _WlArgument(ctypes.Union):
+    _fields_ = [
+        ("i", ctypes.c_int32),
+        ("u", ctypes.c_uint32),
+        ("f", ctypes.c_int32),
+        ("s", ctypes.c_char_p),
+        ("o", ctypes.c_void_p),
+        ("n", ctypes.c_uint32),
+        ("a", ctypes.c_void_p),
+        ("h", ctypes.c_int32),
+    ]
+
+
+class PlasmaIdle:
+    """Fail-closed Wayland ext_idle_notifier_v1 v2 seat input watcher for KDE Plasma."""
+
+    def __init__(self, display_name=None):
+        self.tracker = SeatTracker()
+        self.wl = ctypes.CDLL("libwayland-client.so.0")
+        ptr, u32, i32 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
+        for name, res, *args in (
+            ("wl_display_connect", ptr, ctypes.c_char_p),
+            ("wl_display_disconnect", None, ptr),
+            ("wl_display_roundtrip", i32, ptr),
+            ("wl_display_dispatch_pending", i32, ptr),
+            ("wl_display_prepare_read", i32, ptr),
+            ("wl_display_read_events", i32, ptr),
+            ("wl_display_cancel_read", None, ptr),
+            ("wl_display_flush", i32, ptr),
+            ("wl_display_get_fd", i32, ptr),
+            ("wl_display_get_error", i32, ptr),
+            (
+                "wl_proxy_marshal_array_flags",
+                ptr,
+                ptr,
+                u32,
+                ctypes.POINTER(_WlInterface),
+                u32,
+                u32,
+                ctypes.POINTER(_WlArgument),
+            ),
+            ("wl_proxy_add_listener", i32, ptr, ptr, ptr),
+            ("wl_proxy_destroy", None, ptr),
+        ):
+            fn = getattr(self.wl, name)
+            fn.restype, fn.argtypes = res, args
+
+        self.dpy = self.wl.wl_display_connect(
+            display_name.encode() if display_name else None
+        )
+        if not self.dpy:
+            raise RuntimeError(
+                "Could not connect to the Wayland display for takeover detection."
+            )
+        self.closed = False
+        self._proxies = []
+        self._refs = []
+        try:
+            self._setup()
+        except Exception:
+            self.close()
+            raise
+
+    def _setup(self):
+        wl = self.wl
+        reg_iface = _WlInterface.in_dll(wl, "wl_registry_interface")
+        seat_iface = _WlInterface.in_dll(wl, "wl_seat_interface")
+
+        notif_events = (_WlMessage * 2)(
+            _WlMessage(b"idled", b"", None),
+            _WlMessage(b"resumed", b"", None),
+        )
+        notif_reqs = (_WlMessage * 1)(_WlMessage(b"destroy", b"", None))
+        notif_iface = _WlInterface(
+            b"ext_idle_notification_v1", 2, 1, notif_reqs, 2, notif_events
+        )
+        notif_types = (ctypes.POINTER(_WlInterface) * 3)(
+            ctypes.pointer(notif_iface), None, ctypes.pointer(seat_iface)
+        )
+        mgr_reqs = (_WlMessage * 3)(
+            _WlMessage(b"destroy", b"", None),
+            _WlMessage(b"get_idle_notification", b"nuo", notif_types),
+            _WlMessage(b"get_input_idle_notification", b"2nuo", notif_types),
+        )
+        mgr_iface = _WlInterface(b"ext_idle_notifier_v1", 2, 3, mgr_reqs, 0, None)
+        self._refs.extend([notif_events, notif_reqs, notif_iface, notif_types, mgr_reqs, mgr_iface])
+
+        a0 = (_WlArgument * 1)()
+        a0[0].n = 0
+        registry = wl.wl_proxy_marshal_array_flags(
+            self.dpy, 1, ctypes.byref(reg_iface), 1, 0, a0
+        )
+        if not registry:
+            raise RuntimeError("Could not query Wayland globals.")
+        self._proxies.append(registry)
+
+        found = {}
+        global_cb = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32
+        )
+        remove_cb = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+
+        @global_cb
+        def on_global(_data, _reg, name, iface, version):
+            key = iface.decode("utf-8", "ignore")
+            if key not in found:
+                found[key] = (name, version)
+
+        @remove_cb
+        def on_remove(_data, _reg, _name):
+            pass
+
+        class _RegListener(ctypes.Structure):
+            _fields_ = [("global", global_cb), ("global_remove", remove_cb)]
+
+        reg_listener = _RegListener(on_global, on_remove)
+        self._refs.extend([on_global, on_remove, reg_listener])
+        wl.wl_proxy_add_listener(registry, ctypes.byref(reg_listener), None)
+        if wl.wl_display_roundtrip(self.dpy) < 0:
+            raise RuntimeError("Wayland display disconnected during setup.")
+
+        if "wl_seat" not in found:
+            raise RuntimeError("Wayland seat is unavailable for takeover detection.")
+        if "ext_idle_notifier_v1" not in found:
+            raise RuntimeError(
+                "KDE Plasma takeover detection requires ext_idle_notifier_v1 v2."
+            )
+        notifier_name, notifier_version = found["ext_idle_notifier_v1"]
+        if notifier_version < 2:
+            raise RuntimeError(
+                "KDE Plasma takeover detection requires ext_idle_notifier_v1 v2 "
+                "(input-only idle notifications)."
+            )
+
+        def bind(iface, name, version):
+            args = (_WlArgument * 4)()
+            args[0].u = name
+            args[1].s = iface.name
+            args[2].u = version
+            args[3].n = 0
+            proxy = wl.wl_proxy_marshal_array_flags(
+                registry, 0, ctypes.byref(iface), version, 0, args
+            )
+            if not proxy:
+                raise RuntimeError("Could not bind Wayland interface.")
+            self._proxies.append(proxy)
+            return proxy
+
+        seat_name, seat_version = found["wl_seat"]
+        seat = bind(seat_iface, seat_name, min(seat_version, 5))
+        notifier = bind(mgr_iface, notifier_name, 2)
+
+        idle_cb = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+
+        @idle_cb
+        def on_idled(_data, _obj):
+            self.tracker.on_idled()
+
+        @idle_cb
+        def on_resumed(_data, _obj):
+            self.tracker.resumed(time.monotonic())
+
+        class _IdleListener(ctypes.Structure):
+            _fields_ = [("idled", idle_cb), ("resumed", idle_cb)]
+
+        idle_listener = _IdleListener(on_idled, on_resumed)
+        self._refs.extend([on_idled, on_resumed, idle_listener])
+
+        # Opcode 2 = get_input_idle_notification(timeout=0, seat): ignores media
+        # idle inhibitors and emits one (resumed, idled) pair per seat input event.
+        args = (_WlArgument * 3)()
+        args[0].n = 0
+        args[1].u = 0
+        args[2].o = seat
+        notif = wl.wl_proxy_marshal_array_flags(
+            notifier, 2, ctypes.byref(notif_iface), 2, 0, args
+        )
+        if not notif:
+            raise RuntimeError("Could not create Wayland input idle notification.")
+        self._proxies.append(notif)
+        wl.wl_proxy_add_listener(notif, ctypes.byref(idle_listener), None)
+        if wl.wl_display_roundtrip(self.dpy) < 0 or wl.wl_display_get_error(self.dpy):
+            raise RuntimeError("Wayland display error while arming takeover detection.")
+        self._cb_iface = _WlInterface.in_dll(wl, "wl_callback_interface")
+        self._fd = wl.wl_display_get_fd(self.dpy)
+
+    def fd(self):
+        return self._fd
+
+    def dispatch(self, timeout=0.0):
+        if self.closed or not self.dpy:
+            raise RuntimeError("Wayland takeover watcher disconnected.")
+        wl = self.wl
+        if wl.wl_display_flush(self.dpy) < 0:
+            raise RuntimeError("Wayland display flush failed.")
+        while wl.wl_display_prepare_read(self.dpy) != 0:
+            if wl.wl_display_dispatch_pending(self.dpy) < 0:
+                raise RuntimeError("Wayland display dispatch failed.")
+        try:
+            poller = select.poll()
+            poller.register(self._fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+            events = poller.poll(max(0, int(timeout * 1000)))
+        except Exception:
+            wl.wl_display_cancel_read(self.dpy)
+            raise
+        if events:
+            _, mask = events[0]
+            if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                wl.wl_display_cancel_read(self.dpy)
+                raise RuntimeError("Wayland display socket error.")
+            if wl.wl_display_read_events(self.dpy) < 0:
+                raise RuntimeError("Wayland display read failed.")
+            if wl.wl_display_dispatch_pending(self.dpy) < 0:
+                raise RuntimeError("Wayland display dispatch failed.")
+        else:
+            wl.wl_display_cancel_read(self.dpy)
+        if wl.wl_display_get_error(self.dpy) != 0:
+            raise RuntimeError("Wayland display protocol error.")
+
+    def _sync_bounded(self, deadline):
+        """Bounded wl_display.sync barrier that never blocks past deadline."""
+        wl = self.wl
+        done = [False]
+        cb_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+
+        @cb_type
+        def on_done(_data, _cb, _serial):
+            done[0] = True
+
+        class _CbListener(ctypes.Structure):
+            _fields_ = [("done", cb_type)]
+
+        listener = _CbListener(on_done)
+        args = (_WlArgument * 1)()
+        args[0].n = 0
+        # wl_display opcode 0 = sync(new_id<wl_callback>)
+        cb = wl.wl_proxy_marshal_array_flags(
+            self.dpy, 0, ctypes.byref(self._cb_iface), 1, 0, args
+        )
+        if not cb:
+            raise RuntimeError("Wayland sync failed.")
+        try:
+            wl.wl_proxy_add_listener(cb, ctypes.byref(listener), None)
+            while not done[0]:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("Wayland display timed out.")
+                self.dispatch(min(0.002, remaining))
+        finally:
+            wl.wl_proxy_destroy(cb)
+
+    def send_sync(self, send_fn, check_takeover=True):
+        """Send one portal input event and wait for KWin's (resumed, idled) cycle."""
+        self.dispatch(0.0)
+        if check_takeover and self.tracker.watching_input and self.tracker.took_over:
+            raise RuntimeError(TAKEOVER_ERROR)
+        self.tracker.credits += 1
+        try:
+            send_fn()
+            deadline = time.monotonic() + IDLE_SYNC_TIMEOUT
+            while self.tracker.credits > 0 or not self.tracker.idled:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.dispatch(min(0.002, remaining))
+            self._sync_bounded(max(deadline, time.monotonic() + 0.02))
+        finally:
+            self.tracker.credits = 0
+        if check_takeover and self.tracker.watching_input and self.tracker.took_over:
+            raise RuntimeError(TAKEOVER_ERROR)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        for proxy in reversed(self._proxies):
+            try:
+                self.wl.wl_proxy_destroy(proxy)
+            except Exception:
+                pass
+        self._proxies.clear()
+        if self.dpy:
+            try:
+                self.wl.wl_display_disconnect(self.dpy)
+            except Exception:
+                pass
+            self.dpy = None
 
 
 class Desktop:
@@ -329,10 +695,13 @@ class Desktop:
         self.loop = loop
         self.emit = emit
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.plasma = is_plasma()
         self.activity = Activity()
         self.keyboard = Keyboard(self.bus)
+        self.plasma_idle = None
+        self.idle_watch = None
         self.session = self.pipeline = self.sample = None
-        self.cursor = self.target = self.pending_move = None
+        self.cursor = self.target = self.pending_move = self.pending_type = None
         self.observed = self.requested = 0
         self.count = 0
         self.waiting = None
@@ -424,6 +793,15 @@ class Desktop:
                 except GLib.Error:
                     pass  # It already ended.
         self.waiting = self.session = None
+        if self.idle_watch is not None:
+            try:
+                GLib.source_remove(self.idle_watch)
+            except Exception:
+                pass
+            self.idle_watch = None
+        if self.plasma_idle is not None:
+            self.plasma_idle.close()
+            self.plasma_idle = None
         self.loop.quit()
         return False
 
@@ -480,6 +858,14 @@ class Desktop:
                 raise RuntimeError(
                     "Turn on “Allow Remote Interaction” and choose a display "
                     "when GNOME asks."
+                )
+            if self.plasma and self.plasma_idle is None:
+                self.plasma_idle = PlasmaIdle()
+                self.idle_watch = GLib.io_add_watch(
+                    self.plasma_idle.fd(),
+                    GLib.PRIORITY_DEFAULT,
+                    GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                    self.on_wayland_idle,
                 )
             self.node, properties = results["streams"][0]
             self.positioned = "position" in properties
@@ -593,9 +979,36 @@ class Desktop:
         )
         return reply.unpack()[0] / 1000
 
+    def on_wayland_idle(self, _fd, condition):
+        if self.stopping or self.plasma_idle is None:
+            return False
+        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            self.closed()
+            return False
+        try:
+            self.plasma_idle.dispatch(0.0)
+        except Exception:
+            self.closed()
+            return False
+        return True
+
     def poll(self):
+        if self.stopping:
+            return False
+        now = time.monotonic()
+        if self.plasma:
+            if self.plasma_idle is None:
+                self.closed()
+                return False
+            try:
+                self.plasma_idle.dispatch(0.0)
+            except Exception:
+                self.closed()
+                return False
+            self.activity.note(now, self.plasma_idle.tracker.last_unexpected)
+            return True
         idle = self.idle()
-        self.activity.update(time.monotonic(), idle)
+        self.activity.update(now, idle)
         return True
 
     def closed(self):
@@ -605,8 +1018,14 @@ class Desktop:
             self.stop()
 
     def notify(self, method, signature, *args):
-        self.call(REMOTE, method, V(signature, (self.session, {}, *args)))
-        self.activity.sent = time.monotonic()
+        def send():
+            self.call(REMOTE, method, V(signature, (self.session, {}, *args)))
+            self.activity.sent = time.monotonic()
+
+        if self.plasma_idle is not None:
+            self.plasma_idle.send_sync(send, check_takeover=False)
+        else:
+            send()
 
     # Commands
 
@@ -627,15 +1046,22 @@ class Desktop:
     def pointer(self, _message):
         now = time.monotonic()
         point = self.cursor or self.origin
+        active = self.activity.active(now) or (
+            self.plasma_idle is not None and self.plasma_idle.tracker.took_over
+        )
         return {
             "x": round(point[0]),
             "y": round(point[1]),
-            "active": self.activity.active(now),
+            "active": active,
         }
 
     def settle(self, message):
         # After a review, only discard input up to the approval itself.
-        self.activity.settle(time.monotonic(), 0 if message.get("reviewed") else 0.3)
+        now = time.monotonic()
+        seconds = 0 if message.get("reviewed") else 0.3
+        self.activity.settle(now, seconds)
+        if self.plasma_idle is not None:
+            self.plasma_idle.tracker.settle(now, seconds)
         self.pending_move = None
 
     def fresh_cursor(self):
@@ -735,6 +1161,46 @@ class Desktop:
             state,
         )
 
+    def release_key(self, code, position=False):
+        """Best-effort key release that still delivers key-up if Wayland failed."""
+        method = "NotifyKeyboardKeycode" if position else "NotifyKeyboardKeysym"
+        sent = [False]
+
+        def raw_send():
+            sent[0] = True
+            self.call(REMOTE, method, V("(oa{sv}iu)", (self.session, {}, code, 0)))
+            self.activity.sent = time.monotonic()
+
+        try:
+            if self.plasma_idle is not None and not self.plasma_idle.closed:
+                self.plasma_idle.send_sync(raw_send, check_takeover=False)
+            else:
+                raw_send()
+        except Exception:
+            if not sent[0]:
+                try:
+                    raw_send()
+                except Exception:
+                    pass
+
+    def plasma_took_over(self):
+        """Return True if PlasmaIdle observed an unexplained external keystroke."""
+        if self.plasma_idle is None:
+            return False
+        tracker = self.plasma_idle.tracker
+        now = time.monotonic()
+        if tracker.took_over or self.activity.active(now):
+            return True
+        # Catch external keystrokes in short gaps between chunks before Activity.WAIT.
+        if (
+            tracker.last_unexpected > 0
+            and tracker.last_unexpected > self.activity.quiet
+            and self.activity.moved < tracker.last_unexpected - 0.05
+        ):
+            tracker.took_over = True
+            return True
+        return False
+
     def press(self, message):
         self.chord(
             [
@@ -744,25 +1210,141 @@ class Desktop:
         )
 
     def chord(self, keys):
+        if self.plasma and self.plasma_idle is None:
+            raise RuntimeError("Wayland takeover watcher disconnected.")
         held = []
+        tracker = self.plasma_idle.tracker if self.plasma_idle is not None else None
+        if tracker is not None:
+            self.plasma_idle.dispatch(0.0)
+            if self.plasma_took_over():
+                raise RuntimeError(TAKEOVER_ERROR)
+            tracker.watching_input = True
         try:
             for code, position in keys:
-                self.key(code, 1, position)
+                if tracker is not None:
+                    self.plasma_idle.dispatch(0.0)
+                    if self.plasma_took_over():
+                        raise RuntimeError(TAKEOVER_ERROR)
                 held.insert(0, (code, position))
+                self.key(code, 1, position)
+                if tracker is not None and tracker.took_over:
+                    raise RuntimeError(TAKEOVER_ERROR)
         finally:
-            for code, position in held:
-                self.key(code, 0, position)
+            try:
+                for code, position in held:
+                    if self.plasma_idle is not None:
+                        self.release_key(code, position)
+                    else:
+                        try:
+                            self.key(code, 0, position)
+                        except Exception:
+                            pass
+            finally:
+                if tracker is not None:
+                    tracker.watching_input = False
 
     def typable(self, message):
         return {"typable": self.keyboard.text(message["text"]) is not None}
 
     def type(self, message):
+        if self.plasma and self.plasma_idle is None:
+            raise RuntimeError("Wayland takeover watcher disconnected.")
         codes = self.keyboard.text(message["text"])
         if codes is None:
             raise ValueError("The active keyboard layout can't type this text.")
         for code in codes:
             self.key(code, 1)
             self.key(code, 0)
+
+    def after_type(self, message, done, fail):
+        """Non-blocking per-keystroke typing with continuous takeover detection on Plasma."""
+        if self.stopping:
+            return
+        try:
+            codes = self.keyboard.text(message["text"])
+        except Exception as error:
+            fail(describe(error))
+            return
+        if codes is None:
+            fail("The active keyboard layout can't type this text.")
+            return
+        if self.plasma and self.plasma_idle is None:
+            fail("Wayland takeover watcher disconnected.")
+            return
+        if self.plasma_idle is None:
+            try:
+                for code in codes:
+                    self.key(code, 1)
+                    self.key(code, 0)
+            except Exception as error:
+                fail(describe(error))
+                return
+            done()
+            return
+        if not codes:
+            done()
+            return
+        job = self.pending_type = object()
+        tracker = self.plasma_idle.tracker
+        try:
+            self.plasma_idle.dispatch(0.0)
+            if self.plasma_took_over():
+                self.pending_type = None
+                fail(TAKEOVER_ERROR)
+                return
+        except Exception as error:
+            self.pending_type = None
+            fail(describe(error))
+            return
+        tracker.watching_input = True
+        index = [0]
+
+        def finish_ok():
+            if self.pending_type is job:
+                self.pending_type = None
+                tracker.watching_input = False
+            done()
+
+        def finish_err(text):
+            if self.pending_type is job:
+                self.pending_type = None
+                tracker.watching_input = False
+            fail(text)
+
+        def step():
+            if self.stopping or self.pending_type is not job:
+                if self.pending_type is job:
+                    self.pending_type = None
+                    tracker.watching_input = False
+                return False
+            code = codes[index[0]]
+            down_attempted = False
+            released = False
+            try:
+                self.plasma_idle.dispatch(0.0)
+                if self.plasma_took_over():
+                    finish_err(TAKEOVER_ERROR)
+                    return False
+                down_attempted = True
+                self.key(code, 1)
+                self.key(code, 0)
+                released = True
+                if tracker.took_over:
+                    finish_err(TAKEOVER_ERROR)
+                    return False
+            except Exception as error:
+                if down_attempted and not released:
+                    self.release_key(code)
+                finish_err(describe(error))
+                return False
+            index[0] += 1
+            if index[0] >= len(codes):
+                finish_ok()
+                return False
+            GLib.timeout_add(TYPE_PACE_MS[index[0] % len(TYPE_PACE_MS)], step)
+            return False
+
+        step()
 
     def paste(self, _message):
         # The source may have disappeared while Opensky saved the clipboard.
@@ -826,6 +1408,9 @@ def main():
                 raise RuntimeError("Screen sharing has not started.")
             if name == "move":
                 desktop.after_move(message, lambda: emit({"id": number}), fail)
+                return
+            if name == "type":
+                desktop.after_type(message, lambda: emit({"id": number}), fail)
                 return
             result = getattr(desktop, name)(message)
             payload = b""

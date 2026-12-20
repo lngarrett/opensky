@@ -149,6 +149,7 @@ class PlasmaKeyboardTest(unittest.TestCase):
         with patch.dict(os.environ, env, clear=False):
             desktop = portal["Desktop"](Mock(), Mock())
             desktop.notify = Mock()
+            desktop.plasma_idle = FakePlasmaIdle(lambda: 10.0)
             desktop.keyboard = portal["Keyboard"](bus)
             return desktop
 
@@ -278,6 +279,226 @@ class PlasmaKeyboardTest(unittest.TestCase):
                     (Path(home) / "kxkbrc").write_bytes(content)
                 desktop = self.make_desktop(bus, home)
                 self.assert_paused(desktop, home)
+
+
+class FakePlasmaIdle:
+    def __init__(self, clock):
+        self.tracker = portal["SeatTracker"]()
+        self.clock = clock
+        self.closed = False
+        self.fail_dispatch = False
+        self.extra_events = {}  # call_index -> extra resumed count
+        self.fail_after_send = set()  # call_indices that raise after send_fn()
+        self.calls = 0
+
+    def fd(self):
+        return 99
+
+    def dispatch(self, _timeout=0.0):
+        if self.fail_dispatch:
+            raise RuntimeError("Wayland display disconnected.")
+
+    def send_sync(self, send_fn, check_takeover=True):
+        self.dispatch(0.0)
+        if check_takeover and self.tracker.watching_input and self.tracker.took_over:
+            raise RuntimeError(portal["TAKEOVER_ERROR"])
+        self.tracker.credits += 1
+        idx = self.calls
+        try:
+            send_fn()
+            # Simulate KWin emitting 1 (resumed, idled) cycle plus any concurrent human event.
+            self.tracker.resumed(self.clock())
+            self.tracker.on_idled()
+            for _ in range(self.extra_events.pop(idx, 0)):
+                self.tracker.resumed(self.clock())
+                self.tracker.on_idled()
+            self.calls += 1
+            if idx in self.fail_after_send:
+                self.fail_dispatch = True
+                raise RuntimeError("Wayland display disconnected.")
+        finally:
+            self.tracker.credits = 0
+        if check_takeover and self.tracker.watching_input and self.tracker.took_over:
+            raise RuntimeError(portal["TAKEOVER_ERROR"])
+
+    def close(self):
+        self.closed = True
+
+
+class PlasmaTakeoverTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 10.0
+        clock = patch("time.monotonic", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.emit = Mock()
+        with patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE"}, clear=False):
+            self.desktop = portal["Desktop"](Mock(), self.emit)
+        self.desktop.call = Mock()
+        self.desktop.session = "/org/freedesktop/portal/desktop/session/1/s"
+        self.desktop.origin = (0, 0)
+        self.desktop.size = (1280, 720)
+        self.desktop.cursor = (100, 100)
+        self.idle = FakePlasmaIdle(lambda: self.now)
+        self.desktop.plasma_idle = self.idle
+        self.desktop.keyboard.active = Mock(return_value={"a": (97, 30), "b": (98, 48)})
+        portal["GLib"].timeout_add.reset_mock()
+
+    def test_seat_tracker_credits_and_activity_mouse_bump_separation(self):
+        self.assertEqual(portal["TAKEOVER_ERROR"], "Paused · You took control")
+        t = portal["SeatTracker"]()
+        t.watching_input = True
+        t.credits = 1
+        t.resumed(10.0)
+        self.assertFalse(t.idled)
+        t.on_idled()
+        self.assertTrue(t.idled)
+        self.assertFalse(t.took_over)
+        self.assertEqual(t.credits, 0)
+        self.assertEqual(t.last_seat_event, 10.0)
+        # Uncredited event during typing trips takeover immediately.
+        t.resumed(10.01)
+        self.assertTrue(t.took_over)
+        # Settle clears takeover and ignores events inside quiet window,
+        # while preserving last_seat_event so static cursor checks stay fail-closed.
+        t.settle(10.1, 0.3)
+        self.assertFalse(t.took_over)
+        t.resumed(10.2)
+        self.assertFalse(t.took_over)
+        self.assertEqual(t.last_seat_event, 10.2)
+        # Activity.note catches external keystrokes even right after our own send,
+        # while still ignoring small pointer bumps accompanied by cursor updates.
+        a = portal["Activity"]()
+        a.sent = 20.0
+        a.note(20.01, 20.01)
+        a.note(20.12, 20.01)
+        self.assertTrue(a.active(20.12))
+        b = portal["Activity"]()
+        b.note(20.01, 20.01)
+        b.pointer(20.03)
+        b.note(20.12, 20.01)
+        self.assertFalse(b.active(20.12))
+
+    def test_continuous_typing_stops_on_human_keypress_with_zero_extra_chars(self):
+        done, fail = Mock(), Mock()
+        scheduled = []
+        portal["GLib"].timeout_add.side_effect = lambda _ms, fn: scheduled.append(fn)
+        self.desktop.after_type({"text": "ababababab"}, done, fail)
+        # First 3 characters succeed (each advances activity.sent!).
+        for _ in range(2):
+            self.now += 0.005
+            fn = scheduled.pop(0)
+            fn()
+        self.assertEqual(self.desktop.call.call_count, 6)  # 3 chars * (down + up)
+        # Human presses a key in the gap before character 4.
+        self.now += 0.002
+        self.idle.tracker.resumed(self.now)
+        fn = scheduled.pop(0)
+        fn()
+        fail.assert_called_once_with(portal["TAKEOVER_ERROR"])
+        done.assert_not_called()
+        self.assertEqual(self.desktop.call.call_count, 6)  # 0 overrun chars!
+        self.assertTrue(self.desktop.pointer({})["active"])
+
+    def test_mid_character_takeover_still_releases_key_and_stops_next_char(self):
+        done, fail = Mock(), Mock()
+        scheduled = []
+        portal["GLib"].timeout_add.side_effect = lambda _ms, fn: scheduled.append(fn)
+        # Inject an extra human resumed event during char 1's keydown (call 0).
+        self.idle.extra_events[0] = 1
+        self.desktop.after_type({"text": "ab"}, done, fail)
+        fail.assert_called_once_with(portal["TAKEOVER_ERROR"])
+        done.assert_not_called()
+        # Char 1 got BOTH down (1) and up (0) — never stuck — and char 2 never ran.
+        self.assertEqual(self.desktop.call.call_count, 2)
+        self.assertEqual(scheduled, [])
+
+    def test_stop_mid_typing_cancels_remaining_characters(self):
+        done, fail = Mock(), Mock()
+        scheduled = []
+        portal["GLib"].timeout_add.side_effect = lambda _ms, fn: scheduled.append(fn)
+        self.desktop.after_type({"text": "ababab"}, done, fail)
+        self.assertEqual(self.desktop.call.call_count, 2)
+        self.desktop.stopping = True
+        scheduled.pop(0)()
+        self.assertEqual(self.desktop.call.call_count, 2)
+        done.assert_not_called()
+        fail.assert_not_called()
+
+    def test_mid_chord_takeover_still_releases_held_modifier(self):
+        # Extra human event during SHIFT down (call 0) causes chord to abort,
+        # and SHIFT must still be released.
+        self.idle.extra_events[0] = 1
+        with self.assertRaisesRegex(RuntimeError, "took control"):
+            self.desktop.chord([(portal["SHIFT"], False), (portal["INSERT"], False)])
+        # SHIFT down (call 0) + SHIFT up in finally (call 1); INSERT never sent.
+        self.assertEqual(self.desktop.call.call_count, 2)
+        self.assertFalse(self.idle.tracker.watching_input)
+
+    def test_wayland_disconnect_mid_keydown_and_chord_still_releases_all_keys(self):
+        # Wayland disconnect right after keydown in after_type still releases key via raw call.
+        self.idle.fail_after_send.add(0)
+        done, fail = Mock(), Mock()
+        self.desktop.after_type({"text": "ab"}, done, fail)
+        fail.assert_called_once()
+        done.assert_not_called()
+        # Call 0 = keydown, call 1 = raw fallback keyup.
+        self.assertEqual(self.desktop.call.call_count, 2)
+        self.assertFalse(self.idle.tracker.watching_input)
+
+        # In chord(), a failed release of one modifier never skips earlier modifiers (ACT-10).
+        self.idle.fail_dispatch = False
+        self.idle.fail_after_send.clear()
+        self.idle.calls = 0
+        self.desktop.call.reset_mock()
+        self.idle.tracker.settle(self.now, 0)
+        released_calls = []
+
+        def flaky_call(iface, method, variant):
+            released_calls.append(method)
+            # Fail on the first release (call index 2: 2 downs + 1st up fails).
+            if len(released_calls) == 3:
+                raise RuntimeError("transient release error")
+
+        self.desktop.call.side_effect = flaky_call
+        self.desktop.chord([(portal["SHIFT"], False), (portal["INSERT"], False)])
+        # Both downs + both release attempts (3rd failed, 4th still executed!).
+        self.assertEqual(len(released_calls), 4)
+        self.assertFalse(self.idle.tracker.watching_input)
+
+    def test_inter_chunk_keypress_blocks_next_type_and_missing_idle_fails_closed(self):
+        # Human presses a key 20ms before after_type starts (inside 90ms Activity.WAIT).
+        self.idle.tracker.resumed(self.now - 0.02)
+        done, fail = Mock(), Mock()
+        self.desktop.after_type({"text": "ab"}, done, fail)
+        fail.assert_called_once_with(portal["TAKEOVER_ERROR"])
+        done.assert_not_called()
+        self.desktop.call.assert_not_called()
+
+        # Missing plasma_idle on Plasma fails closed on after_type and chord.
+        self.desktop.plasma_idle = None
+        fail.reset_mock()
+        self.desktop.after_type({"text": "ab"}, done, fail)
+        fail.assert_called_once()
+        with self.assertRaises(RuntimeError):
+            self.desktop.chord([(portal["SHIFT"], False)])
+        self.desktop.call.assert_not_called()
+
+    def test_wayland_disconnect_and_missing_idle_watcher_fail_closed(self):
+        self.idle.fail_dispatch = True
+        self.assertFalse(self.desktop.poll())
+        self.emit.assert_any_call({"event": "closed"})
+        self.assertTrue(self.desktop.stopping)
+        self.assertTrue(self.idle.closed)
+
+        # Missing plasma_idle on Plasma must also fail closed on poll.
+        emit2 = Mock()
+        with patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE"}, clear=False):
+            d2 = portal["Desktop"](Mock(), emit2)
+        d2.plasma_idle = None
+        self.assertFalse(d2.poll())
+        emit2.assert_any_call({"event": "closed"})
+        self.assertTrue(d2.stopping)
 
 
 class FrameTest(unittest.TestCase):
