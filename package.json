@@ -27,6 +27,7 @@
     "dist:linux": "electron-builder --linux AppImage --x64 --publish never --config.appImage.artifactName='Opensky-${version}-linux-x64.${ext}' && electron-builder --linux tar.gz --x64 --publish never",
     "test:chatgpt": "node scripts/start.js scripts/check-chatgpt.js",
     "test:gnome": "node scripts/start.js scripts/check-gnome.js",
+    "test:kde": "node scripts/start.js scripts/check-kde.js",
     "test:gemini": "node scripts/check-gemini.js",
     "test:local": "node scripts/start.js scripts/check-local.js",
     "test:scroll": "node scripts/start.js scripts/check-scroll.js",

@@ -669,6 +669,8 @@ const korean = {
     "일시 중지 · 대상이 변경되었습니다. 다시 요청하세요.",
   "Paused · GNOME couldn’t confirm your keyboard layout.":
     "일시 중지 · GNOME에서 키보드 배열을 확인할 수 없습니다.",
+  "Paused · KDE Plasma couldn’t confirm your keyboard layout.":
+    "일시 중지 · KDE Plasma에서 키보드 배열을 확인할 수 없습니다.",
 
   "Focus a window before opening Opensky.":
     "Opensky를 열기 전에 대상 창을 선택하세요.",
@@ -702,10 +704,14 @@ const korean = {
     "클릭과 입력을 사용하려면 손쉬운 사용 권한을 허용하세요.",
   "Standard apps only. Windows protects elevated windows.":
     "일반 앱만 제어할 수 있습니다. 관리자 권한으로 실행되는 창은 Windows가 보호합니다.",
-  "Use GNOME, Hyprland or an X11 session.":
-    "GNOME, Hyprland 또는 X11 세션을 사용하세요.",
+  "Use GNOME, KDE Plasma, Hyprland or an X11 session.":
+    "GNOME, KDE Plasma, Hyprland 또는 X11 세션을 사용하세요.",
+  "Allow remote control and screen sharing when KDE Plasma asks.":
+    "KDE Plasma가 요청하면 원격 제어와 화면 공유를 허용하세요.",
   "Choose a display and turn on “Allow Remote Interaction”.":
     "디스플레이를 선택하고 원격 상호작용을 허용하세요.",
+  "Uses the same KDE Plasma permission as desktop control.":
+    "데스크톱 제어와 같은 KDE Plasma 권한을 사용합니다.",
   "Uses the same GNOME permission as desktop control.":
     "데스크톱 제어와 같은 GNOME 권한을 사용합니다.",
   "Hyprland tools found. Use one display.":
@@ -1418,6 +1424,8 @@ const simplifiedChinese = {
     "已暂停 · 目标已改变，请重新发出指令。",
   "Paused · GNOME couldn’t confirm your keyboard layout.":
     "已暂停 · GNOME 无法确认当前的键盘布局。",
+  "Paused · KDE Plasma couldn’t confirm your keyboard layout.":
+    "已暂停 · KDE Plasma 无法确认当前的键盘布局。",
 
   "Focus a window before opening Opensky.":
     "打开 Opensky 前，请先选中目标窗口。",
@@ -1449,6 +1457,12 @@ const simplifiedChinese = {
     "请授予“辅助功能”权限，以便点击和输入。",
   "Standard apps only. Windows protects elevated windows.":
     "Windows 会保护管理员窗口，仅可控制普通应用。",
+  "Use GNOME, KDE Plasma, Hyprland or an X11 session.":
+    "请使用 GNOME、KDE Plasma、Hyprland 或 X11 会话。",
+  "Allow remote control and screen sharing when KDE Plasma asks.":
+    "在 KDE Plasma 询问时允许远程控制和屏幕共享。",
+  "Uses the same KDE Plasma permission as desktop control.":
+    "与桌面控制使用相同的 KDE Plasma 权限。",
 
   "Hyprland tools found. Use one display.":
     "已找到 Hyprland 工具。请仅使用一台显示器。",
@@ -2224,6 +2238,8 @@ const traditionalChinese = {
     "已暫停 · 目標已變更，請重新發出指令。",
   "Paused · GNOME couldn’t confirm your keyboard layout.":
     "已暫停 · GNOME 無法確認目前的鍵盤配置。",
+  "Paused · KDE Plasma couldn’t confirm your keyboard layout.":
+    "已暫停 · KDE Plasma 無法確認目前的鍵盤配置。",
 
   "Focus a window before opening Opensky.":
     "開啟 Opensky 前，請先選取目標視窗。",
@@ -2255,6 +2271,12 @@ const traditionalChinese = {
     "請授予「輔助使用」權限，以便點按和輸入。",
   "Standard apps only. Windows protects elevated windows.":
     "Windows 會保護系統管理員視窗，只能控制一般應用程式。",
+  "Use GNOME, KDE Plasma, Hyprland or an X11 session.":
+    "請使用 GNOME、KDE Plasma、Hyprland 或 X11 工作階段。",
+  "Allow remote control and screen sharing when KDE Plasma asks.":
+    "在 KDE Plasma 詢問時允許遠端控制和螢幕分享。",
+  "Uses the same KDE Plasma permission as desktop control.":
+    "與桌面控制使用相同的 KDE Plasma 權限。",
 
   "Hyprland tools found. Use one display.":
     "已找到 Hyprland 工具。請只使用一台顯示器。",

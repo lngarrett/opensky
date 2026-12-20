@@ -384,7 +384,7 @@ class PlasmaTakeoverTest(unittest.TestCase):
         scheduled = []
         portal["GLib"].timeout_add.side_effect = lambda _ms, fn: scheduled.append(fn)
         self.desktop.after_type({"text": "ababababab"}, done, fail)
-        # First 3 characters succeed (each advances activity.sent!).
+        # First 3 characters succeed while each advances activity.sent.
         for _ in range(2):
             self.now += 0.005
             fn = scheduled.pop(0)
@@ -397,7 +397,7 @@ class PlasmaTakeoverTest(unittest.TestCase):
         fn()
         fail.assert_called_once_with(portal["TAKEOVER_ERROR"])
         done.assert_not_called()
-        self.assertEqual(self.desktop.call.call_count, 6)  # 0 overrun chars!
+        self.assertEqual(self.desktop.call.call_count, 6)  # 0 overrun chars
         self.assertTrue(self.desktop.pointer({})["active"])
 
     def test_mid_character_takeover_still_releases_key_and_stops_next_char(self):
@@ -409,7 +409,7 @@ class PlasmaTakeoverTest(unittest.TestCase):
         self.desktop.after_type({"text": "ab"}, done, fail)
         fail.assert_called_once_with(portal["TAKEOVER_ERROR"])
         done.assert_not_called()
-        # Char 1 got BOTH down (1) and up (0) — never stuck — and char 2 never ran.
+        # Char 1 got both down (1) and up (0), and char 2 never ran.
         self.assertEqual(self.desktop.call.call_count, 2)
         self.assertEqual(scheduled, [])
 
@@ -462,7 +462,7 @@ class PlasmaTakeoverTest(unittest.TestCase):
 
         self.desktop.call.side_effect = flaky_call
         self.desktop.chord([(portal["SHIFT"], False), (portal["INSERT"], False)])
-        # Both downs + both release attempts (3rd failed, 4th still executed!).
+        # Both downs plus both release attempts ran even though the first release failed.
         self.assertEqual(len(released_calls), 4)
         self.assertFalse(self.idle.tracker.watching_input)
 
@@ -499,6 +499,58 @@ class PlasmaTakeoverTest(unittest.TestCase):
         self.assertFalse(d2.poll())
         emit2.assert_any_call({"event": "closed"})
         self.assertTrue(d2.stopping)
+
+    def test_scaled_plasma_uses_logical_absolute_motion(self):
+        d = self.desktop
+        d.node = 43
+        d.origin, d.size = (0, 0), (1280, 720)
+        d.scaled = True
+        d.cursor = (640.0, 360.0)
+        d.observed = self.now - 2.0  # Even stale cursor works with absolute move on KWin.
+        done, fail = Mock(), Mock()
+        d.after_move({"x": 300, "y": 200}, done, fail)
+        fail.assert_not_called()
+        d.call.assert_called_once()
+        self.assertEqual(d.call.call_args.args[1], "NotifyPointerMotionAbsolute")
+
+    def test_static_plasma_cursor_confirms_without_jiggle_and_fails_on_input(self):
+        d = self.desktop
+        d.node = 43
+        d.origin, d.size = (0, 0), (1280, 720)
+        d.cursor = (300.0, 200.0)
+        d.observed = 5.0
+        self.now = 10.0  # Older than POINTER_TIMEOUT, with zero seat input since observed.
+        done, fail = Mock(), Mock()
+        d.after_move({"x": 300, "y": 200}, done, fail)
+        done.assert_called_once()
+        fail.assert_not_called()
+        d.call.assert_not_called()  # No redundant move or cursor jiggle.
+        d.click({"x": 300, "y": 200, "button": "left", "count": 1})
+        self.assertEqual(d.call.call_count, 2)
+
+        # Even if settle() clears took_over after a seat event, last_seat_event
+        # stays >= observed so static confirmation still fails closed.
+        d.call.reset_mock()
+        self.idle.tracker.resumed(6.0)
+        self.idle.tracker.settle(6.1, 0.3)
+        self.assertFalse(d.confirmed_static_plasma((300, 200)))
+        self.assertFalse(d.confirmed((300, 200)))
+        with self.assertRaises(RuntimeError):
+            d.click({"x": 300, "y": 200, "button": "left", "count": 1})
+        d.call.assert_not_called()
+
+        # An unconfirmed prior move (requested >= observed) cannot use static confirmation.
+        d.observed = 7.0
+        d.requested = 7.0
+        self.assertFalse(d.confirmed_static_plasma((300, 200)))
+        d.observed = 8.0
+        self.assertTrue(d.confirmed_static_plasma((300, 200)))
+
+        # Wayland dispatch failure during static check closes the session fail-closed.
+        self.idle.fail_dispatch = True
+        self.assertFalse(d.confirmed_static_plasma((300, 200)))
+        self.emit.assert_any_call({"event": "closed"})
+        self.assertTrue(d.stopping)
 
 
 class FrameTest(unittest.TestCase):

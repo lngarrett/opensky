@@ -6,7 +6,10 @@ const path = require("node:path");
 const {
   gnome,
   isGnomeWayland,
+  isPlasmaWayland,
+  isPortalWayland,
   portalDisplay,
+  portalSingleDisplay,
   portalSource,
 } = require("../app/gnome");
 const { linux } = require("../app/linux");
@@ -58,7 +61,7 @@ function helper(reply) {
   return { spawn, started, sent };
 }
 
-test("use the portal on GNOME Wayland only", () => {
+test("use the portal on GNOME and KDE Plasma Wayland only", () => {
   const wayland = { WAYLAND_DISPLAY: "wayland-0" };
   assert(isGnomeWayland({ ...wayland, XDG_CURRENT_DESKTOP: "ubuntu:GNOME" }));
   assert(!isGnomeWayland({ ...wayland, XDG_CURRENT_DESKTOP: "KDE" }));
@@ -71,6 +74,19 @@ test("use the portal on GNOME Wayland only", () => {
     }),
   );
   assert(linux({ ...wayland, XDG_CURRENT_DESKTOP: "GNOME" }).gnome);
+  assert(isPlasmaWayland({ ...wayland, XDG_CURRENT_DESKTOP: "KDE" }));
+  assert(isPortalWayland({ ...wayland, XDG_CURRENT_DESKTOP: "KDE" }));
+  assert(!isPlasmaWayland({ XDG_CURRENT_DESKTOP: "KDE" }));
+  assert(
+    !isPlasmaWayland({
+      ...wayland,
+      XDG_CURRENT_DESKTOP: "KDE",
+      HYPRLAND_INSTANCE_SIGNATURE: "x",
+    }),
+  );
+  const plasma = linux({ ...wayland, XDG_CURRENT_DESKTOP: "KDE" });
+  assert(plasma.gnome && plasma.plasma);
+  assert.equal(plasma.windowTypes, undefined);
 });
 
 test("only GNOME uses a movable utility bar and a toolbar overlay", () => {
@@ -104,6 +120,124 @@ test("recording on the secondary display never guesses a source", () => {
     null,
   );
   assert.equal(portalSource(sources, screens, null), null);
+});
+
+test("single-display KDE Plasma matches exact, scaled, and unpositioned streams only", () => {
+  const scaled = [
+    {
+      id: 1,
+      scaleFactor: 1.5,
+      bounds: { x: 0, y: 0, width: 1280, height: 720 },
+    },
+  ];
+  const physical = [
+    {
+      id: 1,
+      scaleFactor: 1,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    },
+  ];
+  const dual = [
+    {
+      id: 1,
+      scaleFactor: 1,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    },
+    {
+      id: 2,
+      scaleFactor: 1,
+      bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+    },
+  ];
+  assert.equal(
+    portalSingleDisplay(scaled, {
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 720,
+      positioned: true,
+    }),
+    scaled[0],
+  );
+  assert.equal(
+    portalSingleDisplay(scaled, {
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 720,
+      positioned: false,
+    }),
+    scaled[0],
+  );
+  // XWayland reports physical 1920x1080 while KWin portal reports logical 1280x720 at 1.5x.
+  assert.equal(
+    portalSingleDisplay(physical, {
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 720,
+      positioned: false,
+    }),
+    physical[0],
+  );
+  // Wrong aspect ratio, absurdly small crop, or multi-display fallback must reject.
+  assert.equal(
+    portalSingleDisplay(physical, {
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 1024,
+      positioned: false,
+    }),
+    null,
+  );
+  assert.equal(
+    portalSingleDisplay(physical, {
+      x: 0,
+      y: 0,
+      width: 160,
+      height: 90,
+      positioned: false,
+    }),
+    null,
+  );
+  assert.equal(
+    portalSingleDisplay(dual, {
+      x: 0,
+      y: 0,
+      width: 1920,
+      height: 1080,
+      positioned: false,
+    }),
+    null,
+  );
+});
+
+test("KDE Plasma maps system apps to KDE equivalents", async () => {
+  const { linux, plasmaApps } = require("../app/linux");
+  assert.deepEqual(plasmaApps.calculator, ["kcalc"]);
+  assert.deepEqual(plasmaApps.calendar, ["merkuro-calendar"]);
+  assert.deepEqual(plasmaApps.settings, ["systemsettings"]);
+  assert.deepEqual(plasmaApps.textedit, ["kwrite"]);
+  assert.deepEqual(plasmaApps.notepad, ["kwrite"]);
+  const plasma = linux({
+    WAYLAND_DISPLAY: "wayland-0",
+    XDG_CURRENT_DESKTOP: "KDE",
+  });
+  const prevPath = process.env.PATH;
+  process.env.PATH = "";
+  try {
+    await assert.rejects(
+      plasma.launch("settings"),
+      /Could not open systemsettings\./,
+    );
+    await assert.rejects(
+      async () => plasma.launch("nonexistent-app"),
+      /Unknown Linux application/,
+    );
+  } finally {
+    process.env.PATH = prevPath;
+  }
 });
 
 test("the portal checks pointer positions and keyboard layouts before input", (t) => {
@@ -430,11 +564,29 @@ test("keep the reason when GNOME declines and disconnects at once", async () => 
   assert.deepEqual(ended, ["Screen sharing was declined."]);
 });
 
-test("setup explains the GNOME permission", () => {
-  const state = (has) => permissions("linux", {}, false, {}, () => has, true);
+test("setup explains the GNOME and KDE Plasma permissions", () => {
+  const state = (has, plasma = false) =>
+    permissions("linux", {}, false, {}, () => has, true, plasma);
   assert.equal(state(true).input, "test");
   assert.match(state(true).detail, /Allow Remote Interaction/);
   assert.equal(state(false).input, "help");
+  assert.equal(state(true, true).input, "test");
+  assert.match(state(true, true).detail, /KDE Plasma/);
+  assert.match(state(true, true).screenDetail, /KDE Plasma/);
+});
+
+test("KDE Plasma portal errors name KDE Plasma", async (t) => {
+  const fake = helper({
+    typable: ({ id }, child) =>
+      child.say({ id, error: "Unknown keyboard layout" }),
+  });
+  const driver = gnome({ spawn: fake.spawn, plasma: true });
+  t.after(() => driver.close());
+  await assert.rejects(driver.cursor(), /KDE Plasma screen sharing ended/);
+  await driver.open();
+  await assert.rejects(driver.typable("a"), {
+    message: "Paused · KDE Plasma couldn’t confirm your keyboard layout.",
+  });
 });
 
 // These rules decide when Opensky hands control back.

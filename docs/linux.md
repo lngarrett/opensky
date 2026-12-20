@@ -1,6 +1,6 @@
 # Linux and Omarchy
 
-The 0.9.7 Linux x64 downloads support **X11** and **Omarchy with Hyprland** on one active display. You can also use the [GNOME desktop portal on Wayland](#gnome-on-wayland) or try a limited local mode on [niri and Sway](#niri-and-sway). Run it as your regular user.
+The 0.9.7 Linux x64 downloads support **X11** and **Omarchy with Hyprland** on one active display. You can also use the desktop portal on [GNOME with Wayland](#gnome-on-wayland) or [KDE Plasma on Wayland](#kde-plasma-on-wayland), or try a limited local mode on [niri and Sway](#niri-and-sway). Run it as your regular user.
 
 ## 1. Install the desktop tools
 
@@ -13,7 +13,7 @@ yay -S --needed wlrctl
 
 **On X11**, install `xdotool` instead.
 
-**On GNOME with Wayland**, install the portal dependencies if your Ubuntu installation lacks them.
+**On GNOME or KDE Plasma with Wayland**, install the portal dependencies if your installation lacks them.
 
 ```sh
 sudo apt install python3-gi gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire
@@ -86,6 +86,18 @@ Opensky waits for GNOME to confirm the pointer position before clicking. Recordi
 
 **If Electron reports a sandbox error**, keep the sandbox enabled. Ask your system administrator to check the sandbox policy for your installation.
 
+## KDE Plasma on Wayland
+
+Opensky uses KDE’s desktop portal (`xdg-desktop-portal-kde`) and PipeWire, with no root access, `uinput`, or KWin script extensions. Install the same PyGObject and GStreamer PipeWire packages as GNOME Wayland, plus `libwayland-client` and `libxkbcommon`.
+
+1. When setup reaches **Let Opensky help on screen**, press **Choose a screen**, or run any command.
+2. In KDE Plasma’s **Remote Control Requested** dialog, click **Allow**. Check **Allow the application to do this without asking next time** to save a restore token and skip the prompt on later launches.
+3. Plasma shows a system indicator while sharing is active. Stop in Opensky or closing the Plasma indicator ends sharing immediately; otherwise it ends after 90 seconds of inactivity.
+
+**Set a shortcut.** In KDE **System Settings → Keyboard → Shortcuts → Add New → Command**, add one shortcut that runs `opensky` and another that runs `opensky --stop`.
+
+**Take back control.** Move the mouse, click or press any key while Opensky works. Opensky uses KWin’s `ext_idle_notifier_v1` v2 input-only idle notifications (ignoring video idle inhibitors) and synchronizes each keystroke so manual typing pauses immediately even during long continuous text entry. If `ext_idle_notifier_v1` v2 or your active keyboard layout (`org.kde.keyboard` / `kxkbrc`) cannot be verified, Opensky fails closed and pauses rather than guessing.
+
 ## niri and Sway
 
 This experimental mode accepts `scroll`, `screenshot`, `open` and `label` in the bar on **one active display**. It skips connection setup, automatic listening and model requests. Quit any running copy of Opensky first.
@@ -141,7 +153,7 @@ For niri or Sway, use the four commands [above](#niri-and-sway). On other suppor
 | `type Hello` | The word “Hello” appears in the document when focus returns. |
 | `scroll down` | Point at a scrollable page and check that it moves. |
 
-If you use display scaling, check that the pointer lands where you expect. **Stop if a click is off target.** On Linux, Opensky can detect pointer movement during a task but can’t reliably detect when you start typing.
+If you use display scaling, check that the pointer lands where you expect. **Stop if a click is off target.** On X11, Hyprland, and GNOME Wayland, Opensky can detect pointer movement during a task but can’t reliably detect when you start typing. On KDE Plasma Wayland, Opensky pauses immediately when you press a key, even during continuous typing.
 
 ## If something doesn’t work
 

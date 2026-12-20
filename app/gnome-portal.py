@@ -1,9 +1,9 @@
-"""GNOME Wayland screen and input through xdg-desktop-portal.
+"""GNOME and KDE Plasma Wayland screen and input through xdg-desktop-portal.
 
 Opensky starts this helper and talks to it over stdin and stdout. Each line is
 one JSON message. A reply with "bytes" is followed by that many raw bytes.
-GNOME asks the person before a session starts and shows an indicator while it is
-open. Nothing here needs root, a uinput device or a shell extension.
+The desktop asks the person before a session starts and shows an indicator
+while it is open. Nothing here needs root, a uinput device or a shell extension.
 """
 
 import ctypes
@@ -696,6 +696,7 @@ class Desktop:
         self.emit = emit
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.plasma = is_plasma()
+        self.desktop_name = "KDE Plasma" if self.plasma else "GNOME"
         self.activity = Activity()
         self.keyboard = Keyboard(self.bus)
         self.plasma_idle = None
@@ -703,6 +704,7 @@ class Desktop:
         self.session = self.pipeline = self.sample = None
         self.cursor = self.target = self.pending_move = self.pending_type = None
         self.observed = self.requested = 0
+        self.scaled = False
         self.count = 0
         self.waiting = None
         self.stopping = False
@@ -739,9 +741,10 @@ class Desktop:
                 except Exception as error:
                     fail(describe(error))
             elif code == 1:
-                fail("Screen sharing was declined. Try again and choose Share.")
+                action = "Allow" if self.plasma else "Share"
+                fail(f"Screen sharing was declined. Try again and choose {action}.")
             else:
-                fail("GNOME closed the sharing request. Try again.")
+                fail(f"{self.desktop_name} closed the sharing request. Try again.")
 
         subscription = self.bus.signal_subscribe(
             PORTAL,
@@ -855,6 +858,10 @@ class Desktop:
 
         def started(results):
             if results.get("devices", 0) & 3 != 3 or not results.get("streams"):
+                if self.plasma:
+                    raise RuntimeError(
+                        "Allow remote control and screen sharing when KDE Plasma asks."
+                    )
                 raise RuntimeError(
                     "Turn on “Allow Remote Interaction” and choose a display "
                     "when GNOME asks."
@@ -958,7 +965,7 @@ class Desktop:
             if self.sample:
                 done()
             elif time.monotonic() > deadline:
-                fail("GNOME didn't send a screen image. Try again.")
+                fail(f"{self.desktop_name} didn't send a screen image. Try again.")
             else:
                 return True
             return False
@@ -1035,7 +1042,7 @@ class Desktop:
         data = self.sample.get_buffer()
         payload = data.extract_dup(0, data.get_size())
         if len(payload) < width * height * 4 or len(payload) % height:
-            raise RuntimeError("Invalid GNOME screen frame.")
+            raise RuntimeError(f"Invalid {self.desktop_name} screen frame.")
         stride = len(payload) // height
         if stride != width * 4:
             payload = b"".join(
@@ -1079,7 +1086,7 @@ class Desktop:
 
     def move(self, target):
         x, y = target
-        if self.scaled:
+        if self.scaled and not self.plasma:
             # GNOME 46 divides absolute positions by the monitor scale again.
             # Relative motion stays in logical units, including fractional pixels.
             self.notify(
@@ -1089,6 +1096,8 @@ class Desktop:
                 y - self.cursor[1],
             )
         else:
+            # KWin maps NotifyPointerMotionAbsolute accurately in logical
+            # coordinates across fractional scales and multi-monitor workspaces.
             self.notify(
                 "NotifyPointerMotionAbsolute",
                 "(oa{sv}udd)",
@@ -1099,13 +1108,43 @@ class Desktop:
         self.target = target
         self.requested = time.monotonic()
 
-    def confirmed(self, target):
+    def confirmed_static_plasma(self, target):
+        """Confirm a stationary pointer on KWin without moving the cursor.
+
+        KWin only emits PipeWire frames on damage, so moving to the cursor's
+        current position emits no new frame. Because PlasmaIdle records every
+        seat event in last_seat_event (never cleared by settle), zero seat
+        events since the last observed cursor at target proves the pointer
+        has not moved.
+        """
+        if not self.plasma or self.plasma_idle is None or self.stopping:
+            return False
+        try:
+            self.plasma_idle.dispatch(0.0)
+        except Exception:
+            self.closed()
+            return False
+        tracker = self.plasma_idle.tracker
         return (
+            self.cursor is not None
+            and self.inside(target)
+            and tuple(round(value) for value in self.cursor) == target
+            and self.observed > 0
+            and self.observed > self.requested
+            and tracker.last_seat_event < self.observed
+            and not tracker.took_over
+            and (self.target is None or self.target == target)
+        )
+
+    def confirmed(self, target):
+        if (
             not self.stopping
             and self.inside(target)
             and self.fresh_cursor()
             and tuple(round(value) for value in self.cursor) == target
-        )
+        ):
+            return True
+        return self.confirmed_static_plasma(target)
 
     def after_move(self, message, done, fail):
         if self.stopping:
@@ -1114,9 +1153,16 @@ class Desktop:
         # frame after failure or a superseded timer cannot do so.
         move = self.pending_move = object()
         target = (message["x"], message["y"])
-        problem = "Paused. GNOME could not confirm the pointer position."
-        if not self.inside(target) or (self.scaled and not self.fresh_cursor()):
+        problem = f"Paused. {self.desktop_name} could not confirm the pointer position."
+        if not self.inside(target) or (
+            self.scaled and not self.plasma and not self.fresh_cursor()
+        ):
             fail(problem)
+            return
+        if self.confirmed_static_plasma(target):
+            self.target = target
+            self.pending_move = None
+            done()
             return
         self.move(target)
         deadline = self.requested + POINTER_TIMEOUT

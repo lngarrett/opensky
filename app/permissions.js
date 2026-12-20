@@ -19,6 +19,7 @@ function permissions(
   env = process.env,
   has = available,
   gnome = false,
+  plasma = false,
 ) {
   if (platform === "darwin") {
     const mic = system.getMediaAccessStatus("microphone");
@@ -51,9 +52,13 @@ function permissions(
       screen: python ? "test" : "help",
       mic: "test",
       detail: python
-        ? "Choose a display and turn on “Allow Remote Interaction”."
+        ? plasma
+          ? "Allow remote control and screen sharing when KDE Plasma asks."
+          : "Choose a display and turn on “Allow Remote Interaction”."
         : "Install python3 and recheck.",
-      screenDetail: "Uses the same GNOME permission as desktop control.",
+      screenDetail: plasma
+        ? "Uses the same KDE Plasma permission as desktop control."
+        : "Uses the same GNOME permission as desktop control.",
     };
   }
   const missing = (hypr ? ["hyprctl", "wtype", "wlrctl"] : ["xdotool"]).filter(
@@ -65,7 +70,7 @@ function permissions(
     screen: hypr && !has("grim") ? "help" : "test",
     mic: "test",
     detail: unsupported
-      ? "Use GNOME, Hyprland or an X11 session."
+      ? "Use GNOME, KDE Plasma, Hyprland or an X11 session."
       : missing.length
         ? "Install " + missing.join(", ") + " and recheck."
         : hypr

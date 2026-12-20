@@ -205,6 +205,8 @@ On GNOME with Wayland, Opensky uses the desktop portal. GNOME asks first and sho
 
 The GNOME helper checks the configured and most recently used input sources locally. If the active layout is unknown, the helper stops before layout-dependent input. It checks again after preparing the clipboard and before sending the paste shortcut.
 
+On KDE Plasma with Wayland, Opensky uses the same desktop portal (`xdg-desktop-portal-kde`) and PipeWire session without root, `uinput`, or KWin scripts. It queries `org.kde.keyboard` and reconciles `kxkbrc` locally, failing closed if the active layout or variant is unknown or conflicting. Takeover detection requires Wayland `ext_idle_notifier_v1` v2 (`get_input_idle_notification`, ignoring media idle inhibitors); if v2 is unavailable or the Wayland connection drops, the session ends immediately. Each typed keystroke is synchronized against seat input events so a manual keypress pauses continuous typing even in apps without accessibility support.
+
 On Hyprland, `grim` can capture a display without a portal prompt. Input tools run as the current user. Never start Opensky as root or disable the Chromium sandbox to fix a launch failure.
 
 When Opensky brings back a bar it hid on Hyprland, it asks the local compositor which window has focus. It compares the process ID and window address for that handoff, discards titles and keeps the identifiers out of files, logs and AI requests.

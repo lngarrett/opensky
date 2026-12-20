@@ -86,7 +86,7 @@ Some topics have their own document, and this guide links to it instead of repea
 | [Separate browser window](#separate-browser-window) | ✅ | ✅ | 🟡 | Typed commands only. Unavailable in limited niri and Sway mode |
 | [Workflows](#workflows) | ✅ | ✅ | 🟡 | Steps that look for a button by name need X11. Not on niri or Sway |
 | [Screenshots and recordings](#screenshots-and-recordings) | ✅ | ✅ | 🟡 | No recording on niri or Sway |
-| [Menus, shortcut and login](#menus-shortcut-and-login) | ✅ | 🟡 | 🟡 | On GNOME with Wayland, people add the shortcut in the system settings |
+| [Menus, shortcut and login](#menus-shortcut-and-login) | ✅ | 🟡 | 🟡 | On GNOME and KDE Plasma with Wayland, people add the shortcut in the system settings |
 | [Automatic updates](#updates) | ✅ | ✅ | 🟡 | Not for the Windows ZIP or the Linux archive |
 | [Command line](#command-line) | 🟡 | 🟡 | 🟡 | Run it from the source code. Text only, with gaps on Mac and Windows |
 
@@ -308,7 +308,7 @@ Opensky can only see and click if your computer allows it. Each system does this
 | --- | --- | --- |
 | Mac | Microphone, seeing the screen, and clicking and typing | The system asks for the microphone. For the other two, you drag Opensky into a list in System Settings |
 | Windows | Nothing up front | The microphone has a switch in Windows Settings |
-| Linux, GNOME with Wayland | Sharing the screen and remote control | One system dialog covers both |
+| Linux, GNOME and KDE Plasma with Wayland | Sharing the screen and remote control | One system dialog covers both |
 | Linux, X11 and Hyprland | Nothing, but it needs [a few desktop tools](docs/linux.md) | You install them |
 
 ### Rules
@@ -321,7 +321,7 @@ Opensky can only see and click if your computer allows it. Each system does this
 | **PERM-4** | Dragging always has another way: the **+** button in the same list. |
 | **PERM-5** | On a Mac, Opensky can remove its own old entry from the list if that entry is broken. Only after you press the button, and it can never give itself access. |
 | **PERM-6** | **Settings → Access → Test everything** checks it all at once. The picture it takes stays on your computer. |
-| **PERM-7** | On GNOME either access row tests both permissions. After a successful test, setup shows both as on for this visit and lets you continue. Cancelling the dialog keeps the option to continue later. |
+| **PERM-7** | On GNOME and KDE Plasma either access row tests both permissions. After a successful test, setup shows both as on for this visit and lets you continue. Cancelling the dialog keeps the option to continue later. |
 
 ### Screens
 
@@ -514,7 +514,7 @@ On a Mac or Windows with multiple displays, choose **Settings → More → Scree
 
 | Rule | What must stay true |
 | --- | --- |
-| **SEE-1** | Opensky shares one screen. The main screen is the default on Mac and Windows. Choosing another lasts until you quit. If the chosen screen goes away, sharing stops until you choose again. GNOME uses its own screen chooser. |
+| **SEE-1** | Opensky shares one screen. The main screen is the default on Mac and Windows. Choosing another lasts until you quit. If the chosen screen goes away, sharing stops until you choose again. GNOME and KDE Plasma use their own screen chooser. |
 | **SEE-2** | Without a live conversation, a picture goes to the AI only when you ask for something and while that request runs. |
 | **SEE-3** | A live conversation keeps sharing while it listens, even when you’re quiet. Opensky says so before it starts, and Stop ends it. |
 | **SEE-4** | Pictures for the AI are never saved to disk by Opensky. |
@@ -536,7 +536,7 @@ On Linux there’s only one pointer, so Opensky moves yours. With **Slower mouse
 
 On a scaled GNOME screen, Opensky works out how far to move from a recent pointer position reported by GNOME. It waits for GNOME to confirm where the pointer landed before clicking. If it can’t confirm the position, it pauses.
 
-If GNOME can’t identify the current keyboard layout, Opensky pauses before typing, pasting or sending a shortcut that depends on the layout.
+If GNOME or KDE Plasma can’t identify the current keyboard layout, Opensky pauses before typing, pasting or sending a shortcut that depends on the layout.
 
 On a Mac, Opensky briefly hides its own markings while it checks a button. It skips points covered by its own windows.
 
@@ -891,7 +891,7 @@ Settings open inside the bar, one page at a time. If you move the bar to a short
 
 Opensky lives where you’d look for it: in the menu bar and the Dock on a Mac, or in the tray and the taskbar on Windows. The menu says what’s going on and has the few things people open it for. If something needs you, that comes first.
 
-The shortcut is Ctrl + Space. If that isn’t free, Opensky tries Alt + Space and then Ctrl + Alt + Space. On GNOME with Wayland, Hyprland, niri and Sway, people set the shortcut [in their desktop](docs/linux.md).
+The shortcut is Ctrl + Space. If that isn’t free, Opensky tries Alt + Space and then Ctrl + Alt + Space. On GNOME and KDE Plasma with Wayland, Hyprland, niri and Sway, people set the shortcut [in their desktop](docs/linux.md).
 
 ### Rules
 
@@ -1046,7 +1046,7 @@ Opensky keeps these in its own folder.
 | `workflows.json` | Your workflows, as plain text |
 | `models/` | The private AI, if you downloaded it |
 | `connector/` | Codex and its desktop tool host for ChatGPT. If an older copy lacks the host, choose ChatGPT in setup to add it from the verified package. |
-| `gnome-session` | On GNOME, the screen you allowed, so it doesn’t ask each time |
+| `gnome-session` | On GNOME and KDE Plasma, the screen you allowed, so it doesn’t ask each time |
 
 ### Rules
 
@@ -1067,7 +1067,7 @@ Opensky keeps these in its own folder.
 | Download | Apple Silicon | x64 | x64 |
 | Comes as | Installer (DMG) or ZIP | Installer or ZIP | AppImage or archive |
 | Signed | Yes, and checked by Apple | Yes | No, use the checksums |
-| Sends clicks and keys with | macOS itself | Windows itself | `xdotool` on X11, `wlrctl` and `wtype` on Hyprland, the system’s portal on GNOME |
+| Sends clicks and keys with | macOS itself | Windows itself | `xdotool` on X11, `wlrctl` and `wtype` on Hyprland, the system’s portal on GNOME and KDE Plasma |
 | Reads button names with | Accessibility | UI Automation | AT-SPI, on X11 |
 
 **Linux isn’t one system.** What works depends on the desktop:
@@ -1077,6 +1077,7 @@ Opensky keeps these in its own folder.
 | X11 | Everything that Linux has |
 | Hyprland and Omarchy | One display. No numbers, and people set their own shortcuts |
 | GNOME with Wayland | Asks once through the system, and shows its own sign while sharing. No numbers |
+| KDE Plasma with Wayland | Asks once through the system, pauses immediately when you start typing, and shows its own sign while sharing. No numbers |
 | niri and Sway | An experiment with four commands: `scroll`, `screenshot`, `open` and `label` |
 
 [How to set up each Linux desktop](docs/linux.md)

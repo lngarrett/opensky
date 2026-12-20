@@ -35,6 +35,18 @@ function isGnomeWayland(env) {
   );
 }
 
+function isPlasmaWayland(env) {
+  return Boolean(
+    env.WAYLAND_DISPLAY &&
+    !env.HYPRLAND_INSTANCE_SIGNATURE &&
+    (env.XDG_CURRENT_DESKTOP || "").split(":").includes("KDE"),
+  );
+}
+
+function isPortalWayland(env) {
+  return isGnomeWayland(env) || isPlasmaWayland(env);
+}
+
 // Match the portal's logical monitor rectangle exactly. Electron can expose
 // only one screen even if the user selected another in the system dialog.
 function portalDisplay(displays, selected) {
@@ -47,6 +59,41 @@ function portalDisplay(displays, selected) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// On a single KDE Plasma display, XWayland may report physical pixels while
+// the portal reports logical coordinates (or omit position when only one
+// output exists). Verify aspect ratio and bounds without guessing across
+// multiple displays.
+function portalSingleDisplay(displays, selected) {
+  const exact = portalDisplay(displays, selected);
+  if (exact) return exact;
+  if (
+    displays.length !== 1 ||
+    !selected ||
+    !Number.isFinite(selected.width) ||
+    !Number.isFinite(selected.height) ||
+    selected.width <= 0 ||
+    selected.height <= 0
+  )
+    return null;
+  const only = displays[0];
+  const scale =
+    Number.isFinite(only.scaleFactor) && only.scaleFactor > 0
+      ? only.scaleFactor
+      : 1;
+  const { width: w, height: h } = only.bounds;
+  const ratio = w / selected.width;
+  if (
+    (Math.abs(selected.width - w) <= 1 && Math.abs(selected.height - h) <= 1) ||
+    (ratio >= 1 &&
+      ratio <= 4 &&
+      Math.abs(ratio - h / selected.height) < 0.05) ||
+    (Math.abs(selected.width * scale - w) <= 2 &&
+      Math.abs(selected.height * scale - h) <= 2)
+  )
+    return only;
+  return null;
+}
+
 function portalSource(sources, displays, selected) {
   const display = portalDisplay(displays, selected);
   if (!display || !Number.isSafeInteger(display.id) || display.id < 0)
@@ -56,16 +103,24 @@ function portalSource(sources, displays, selected) {
 }
 
 class Portal {
-  constructor({ spawn = start, silent = SILENT } = {}) {
+  constructor({ spawn = start, silent = SILENT, plasma = false } = {}) {
     this.spawn = spawn;
     this.silent = silent;
+    this.plasma = Boolean(plasma);
+    this.desktop = this.plasma ? "KDE Plasma" : "GNOME";
+    this.endedMessage = this.plasma
+      ? "KDE Plasma screen sharing ended."
+      : ENDED;
+    this.layoutError = this.plasma
+      ? "Paused · KDE Plasma couldn’t confirm your keyboard layout."
+      : "Paused · GNOME couldn’t confirm your keyboard layout.";
     this.requests = new Map();
     this.id = 0;
     this.touched = false;
     // Only open() turns this on. After Stop, a late reply or pointer check
     // must not start sharing again.
     this.allowed = false;
-    // Replaced by the app so a later launch can skip the GNOME dialog.
+    // Replaced by the app so a later launch can skip the portal dialog.
     this.token = { load: () => null, save: () => {} };
     // Called if sharing ends without Opensky asking for it.
     this.ended = () => {};
@@ -75,7 +130,7 @@ class Portal {
     return this.resume();
   }
   resume() {
-    if (!this.allowed) return Promise.reject(Error(ENDED));
+    if (!this.allowed) return Promise.reject(Error(this.endedMessage));
     if (this.opening) return this.opening;
     const opening = (this.opening = this.connect().catch((e) => {
       // Stop and a new command can come first. Leave that session alone.
@@ -87,16 +142,16 @@ class Portal {
   async connect() {
     const turn = (this.turn = {});
     const current = () => this.turn === turn;
-    // GNOME replaces the saved permission each time. Let a stopped session
+    // The portal replaces the saved permission each time. Let a stopped session
     // hand back the new one before asking again.
     await this.gone;
-    if (!current()) throw Error(ENDED);
+    if (!current()) throw Error(this.endedMessage);
     // Use the system libraries and desktop session. Provider keys and the
     // AppImage's library overrides have no place in the Python helper.
     const env = { PATH: "/usr/bin:/bin" };
     for (const [name, value] of Object.entries(process.env)) {
       if (
-        /^(HOME|USER|LANG|LANGUAGE|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS|XDG_\w+|LC_\w+|PIPEWIRE_REMOTE)$/.test(
+        /^(HOME|USER|LANG|LANGUAGE|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS|XDG_\w+|LC_\w+|PIPEWIRE_REMOTE|XKB_DEFAULT_\w+)$/.test(
           name,
         )
       )
@@ -133,13 +188,13 @@ class Portal {
     });
     child.stdin.on("error", () => {});
     child.on("error", () =>
-      ended("Install python3 to control GNOME on Wayland."),
+      ended("Install python3 to control " + this.desktop + " on Wayland."),
     );
     child.on("close", () =>
       ended(
         /No module named|Namespace .* not available|no element/.test(problem)
           ? "Install python3-gi, gir1.2-gst-plugins-base-1.0 and gstreamer1.0-pipewire."
-          : ENDED,
+          : this.endedMessage,
       ),
     );
     child.stdout.on("data", (chunk) => {
@@ -166,10 +221,10 @@ class Portal {
           try {
             message = JSON.parse(data.subarray(0, end));
           } catch {
-            return ended("Invalid GNOME desktop response.");
+            return ended("Invalid " + this.desktop + " desktop response.");
           }
           if (!message || typeof message !== "object" || Array.isArray(message))
-            return ended("Invalid GNOME desktop response.");
+            return ended("Invalid " + this.desktop + " desktop response.");
           chunks = [data.subarray(end + 1)];
           size = chunks[0].length;
           if ("bytes" in message) {
@@ -181,16 +236,16 @@ class Portal {
               bytes !== width * height * 4 ||
               bytes > 256 * 1024 * 1024
             )
-              return ended("Invalid GNOME screen frame.");
+              return ended("Invalid " + this.desktop + " screen frame.");
             header = message;
           } else if (message.event === "ready") connected();
           else if (message.event === "token") {
             try {
               this.token.save(message.token);
             } catch {
-              // Sharing can continue. GNOME will ask again next time.
+              // Sharing can continue. The desktop will ask again next time.
             }
-          } else if (message.event === "closed") ended(ENDED);
+          } else if (message.event === "closed") ended(this.endedMessage);
           else {
             if (current() && !this.bounds) failure = message.error;
             this.settle(message);
@@ -198,12 +253,12 @@ class Portal {
         }
       }
     });
-    // Until now the helper hasn't contacted GNOME, so Stop can just kill it.
+    // Until now the helper hasn't contacted the portal, so Stop can just kill it.
     await Promise.race([ready, this.gone]);
-    if (!current()) throw Error(failure || ENDED);
+    if (!current()) throw Error(failure || this.endedMessage);
     this.contacted = true;
     const { monitor } = await this.send("start", { token: this.token.load() });
-    if (!current()) throw Error(ENDED);
+    if (!current()) throw Error(this.endedMessage);
     this.bounds = monitor;
     this.rest();
   }
@@ -211,7 +266,10 @@ class Portal {
   // listening can resume with its next request.
   rest() {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.disconnect(ENDED), this.silent);
+    this.timer = setTimeout(
+      () => this.disconnect(this.endedMessage),
+      this.silent,
+    );
     this.timer.unref?.();
   }
   settle(message, image) {
@@ -219,15 +277,13 @@ class Portal {
     if (!request) return;
     this.requests.delete(message.id);
     if (message.error === "Unknown keyboard layout")
-      request.reject(
-        Error("Paused · GNOME couldn’t confirm your keyboard layout."),
-      );
+      request.reject(Error(this.layoutError));
     else if (message.error) request.reject(Error(message.error));
     else request.resolve(image ? { ...message, image } : message);
   }
   send(op, values) {
     return new Promise((resolve, reject) => {
-      if (!this.child) throw Error(ENDED);
+      if (!this.child) throw Error(this.endedMessage);
       const id = ++this.id;
       this.requests.set(id, { resolve, reject });
       this.child.stdin.write(JSON.stringify({ ...values, id, op }) + "\n");
@@ -236,11 +292,12 @@ class Portal {
   async call(op, values) {
     const opening = this.resume();
     await opening;
-    if (!this.allowed || opening !== this.opening) throw Error(ENDED);
+    if (!this.allowed || opening !== this.opening)
+      throw Error(this.endedMessage);
     this.rest();
     return this.send(op, values);
   }
-  close(message = ENDED) {
+  close(message = this.endedMessage) {
     this.allowed = false;
     this.disconnect(message);
   }
@@ -267,9 +324,12 @@ function gnome(options) {
   const portal = new Portal(options);
   return {
     gnome: true,
+    plasma: portal.plasma,
     // GNOME can forget skipTaskbar when a window hides. Keep both windows
     // out of the taskbar, but only the bar needs to be movable.
-    windowTypes: { bar: "utility", overlay: "toolbar" },
+    windowTypes: portal.plasma
+      ? undefined
+      : { bar: "utility", overlay: "toolbar" },
     portal,
     // Updated by cursor(), which Opensky reads right before this.
     typing: () => portal.touched,
@@ -321,4 +381,13 @@ function gnome(options) {
     paste: () => portal.call("paste"),
   };
 }
-module.exports = { gnome, isGnomeWayland, portalDisplay, portalSource, Portal };
+module.exports = {
+  gnome,
+  isGnomeWayland,
+  isPlasmaWayland,
+  isPortalWayland,
+  portalDisplay,
+  portalSingleDisplay,
+  portalSource,
+  Portal,
+};

@@ -4,7 +4,7 @@ const { mkdtempSync, rmSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { spawnSync } = require("node:child_process");
-const { isGnomeWayland } = require("../app/gnome");
+const { isPortalWayland } = require("../app/gnome");
 const name = process.argv[2];
 if (name === "windows-arrows")
   require("./windows-arrow-fixture").checkRunner(process);
@@ -15,7 +15,7 @@ try {
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   const flags =
-    process.platform === "linux" && isGnomeWayland(env)
+    process.platform === "linux" && isPortalWayland(env)
       ? ["--ozone-platform=x11"]
       : [];
   const args = [...flags, join(__dirname, name + ".js"), profile];

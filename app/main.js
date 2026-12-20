@@ -126,7 +126,7 @@ const {
   reviewCount,
 } = require("./controls/review");
 const { paste } = require("./paste");
-const { portalDisplay, portalSource } = require("./gnome");
+const { portalDisplay, portalSingleDisplay, portalSource } = require("./gnome");
 const { createShare, WorkScreen } = require("./share");
 const { Login, LOGIN_FLAG } = require("./login");
 const {
@@ -321,11 +321,19 @@ function problem(message) {
 const primary = () => screen.getPrimaryDisplay();
 const workScreen = new WorkScreen(screen);
 const multiple = () => !linux && workScreen.all().length > 1;
-// On GNOME the person picks which display to share.
+// On GNOME/KDE Plasma the person picks which display to share.
 const shared = () => {
   if (!driver.gnome) return workScreen.display();
-  const display = portalDisplay(screen.getAllDisplays(), driver.portal.bounds);
-  if (!display) throw Error("Can't verify the display selected in GNOME.");
+  const displays = screen.getAllDisplays();
+  const display = driver.plasma
+    ? portalSingleDisplay(displays, driver.portal.bounds)
+    : portalDisplay(displays, driver.portal.bounds);
+  if (!display)
+    throw Error(
+      driver.plasma
+        ? "Can't verify the display selected in KDE Plasma."
+        : "Can't verify the display selected in GNOME.",
+    );
   return display;
 };
 const apiKey = () => readKey(provider(), config, safeStorage, providerEnv);
@@ -477,6 +485,7 @@ const permissionState = () =>
     undefined,
     undefined,
     driver.gnome,
+    driver.plasma,
   );
 const login = new Login({ app });
 const updates = new Updates({

@@ -30,16 +30,40 @@ test("Chinese UI honors the script before the region and survives a second looku
     assert.equal(language(locale), "en");
 });
 
-test("a missing GNOME keyboard layout explains the pause in each language", () => {
-  const message = "Paused · GNOME couldn’t confirm your keyboard layout.";
-  for (const [locale, label] of [
-    ["ko", "키보드"],
-    ["zh-Hans", "键盘布局"],
-    ["zh-Hant", "鍵盤配置"],
-  ]) {
-    const translated = translate(locale, message);
-    assert(translated.includes(label));
-    assert(translated.includes(" · GNOME"));
+test("a missing GNOME or KDE Plasma keyboard layout explains the pause in each language", () => {
+  for (const desktop of ["GNOME", "KDE Plasma"]) {
+    const message = `Paused · ${desktop} couldn’t confirm your keyboard layout.`;
+    for (const [locale, label] of [
+      ["ko", "키보드"],
+      ["zh-Hans", "键盘布局"],
+      ["zh-Hant", "鍵盤配置"],
+    ]) {
+      const translated = translate(locale, message);
+      assert(translated.includes(label));
+      assert(translated.includes(` · ${desktop}`));
+    }
+  }
+  const { permissions } = require("../app/permissions");
+  const plasma = permissions("linux", {}, false, {}, () => true, true, true);
+  const unsupported = permissions(
+    "linux",
+    {},
+    false,
+    { WAYLAND_DISPLAY: "wayland-0" },
+    () => true,
+    false,
+    false,
+  );
+  for (const locale of ["ko", "zh-Hans", "zh-Hant"]) {
+    for (const text of [
+      plasma.detail,
+      plasma.screenDetail,
+      unsupported.detail,
+    ]) {
+      const translated = translate(locale, text);
+      assert.notEqual(translated, text, locale + ": " + text);
+      assert(translated.includes("KDE Plasma"), locale + ": " + translated);
+    }
   }
 });
 

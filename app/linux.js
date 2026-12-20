@@ -1,7 +1,7 @@
 // Linux input is deliberately unprivileged. Never interpolate a prompt into a shell.
 const { execFile, spawn } = require("node:child_process");
 const { homedir } = require("node:os");
-const { gnome, isGnomeWayland } = require("./gnome");
+const { gnome, isPlasmaWayland, isPortalWayland } = require("./gnome");
 const { normalizeShortcut } = require("./commands");
 const { waylandCommands, scrollSteps } = require("./wayland");
 
@@ -100,6 +100,14 @@ const apps = {
   notepad: ["gnome-text-editor"],
 };
 const gnomeApps = { ...apps, settings: ["gnome-control-center"] };
+const plasmaApps = {
+  ...apps,
+  calculator: ["kcalc"],
+  calendar: ["merkuro-calendar"],
+  settings: ["systemsettings"],
+  textedit: ["kwrite"],
+  notepad: ["kwrite"],
+};
 function launch(name, list = apps) {
   if (!Object.hasOwn(list, name)) throw Error("Unknown Linux application");
   const [bin, ...args] = list[name];
@@ -115,11 +123,12 @@ function launch(name, list = apps) {
   });
 }
 function linux(env = process.env, exec = run) {
-  if (isGnomeWayland(env)) {
-    const driver = gnome();
+  if (isPortalWayland(env)) {
+    const plasma = isPlasmaWayland(env);
+    const driver = gnome({ plasma });
     return {
       ...driver,
-      launch: (name) => launch(name, gnomeApps),
+      launch: (name) => launch(name, plasma ? plasmaApps : gnomeApps),
       async press(value) {
         const names = normalizeShortcut(value).split("+");
         chord(names.join("+"));
@@ -130,7 +139,9 @@ function linux(env = process.env, exec = run) {
   const hypr = Boolean(env.HYPRLAND_INSTANCE_SIGNATURE);
   function supported() {
     if (!hypr && env.WAYLAND_DISPLAY)
-      throw Error("Input requires GNOME, Hyprland or an X11 session.");
+      throw Error(
+        "Input requires GNOME, KDE Plasma, Hyprland or an X11 session.",
+      );
   }
   async function dispatch(expr, ...options) {
     const output = await exec("hyprctl", ["dispatch", expr], ...options);
@@ -297,4 +308,4 @@ function linux(env = process.env, exec = run) {
     },
   };
 }
-module.exports = { linux, chord };
+module.exports = { linux, chord, plasmaApps };
