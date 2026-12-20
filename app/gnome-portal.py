@@ -8,6 +8,7 @@ while it is open. Nothing here needs root, a uinput device or a shell extension.
 
 import ctypes
 import json
+import math
 import os
 import select
 import sys
@@ -702,6 +703,7 @@ class Desktop:
         self.plasma_idle = None
         self.idle_watch = None
         self.session = self.pipeline = self.sample = None
+        self.rec_pipeline = self.pending_record = None
         self.cursor = self.target = self.pending_move = self.pending_type = None
         self.observed = self.requested = 0
         self.scaled = False
@@ -779,6 +781,7 @@ class Desktop:
             self.finish()
 
     def finish(self):
+        self.stop_record()
         for path, kind in ((self.waiting, "Request"), (self.session, "Session")):
             if path:
                 try:
@@ -1392,6 +1395,181 @@ class Desktop:
 
         step()
 
+    def stop_record(self, error=None):
+        """Abort any active recording and release its GStreamer pipeline."""
+        active = self.pending_record
+        self.pending_record = None
+        if active is not None:
+            active["cleanup"]()
+            if error:
+                active["fail"](error)
+        elif self.rec_pipeline is not None:
+            try:
+                self.rec_pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            self.rec_pipeline = None
+
+    def cancel(self, _message):
+        self.pending_move = None
+        self.pending_type = None
+        if self.plasma_idle is not None:
+            self.plasma_idle.tracker.watching_input = False
+        self.stop_record("Recording stopped.")
+
+    def after_record(self, message, done, fail):
+        """Record the active PipeWire screen stream to WebM asynchronously."""
+        if self.stopping:
+            return
+        if self.pending_record is not None:
+            fail("A recording is already in progress.")
+            return
+        seconds = message.get("seconds", 0)
+        if (
+            type(seconds) not in (int, float)
+            or not math.isfinite(seconds)
+            or not (1 <= seconds <= 15)
+        ):
+            fail("Recording duration must be between 1 and 15 seconds.")
+            return
+        if not Gst.ElementFactory.find("vp8enc") or not Gst.ElementFactory.find(
+            "webmmux"
+        ):
+            fail("Install gstreamer1.0-plugins-good to record on KDE Plasma.")
+            return
+        caps = self.sample.get_caps().get_structure(0)
+        width, height = caps.get_value("width"), caps.get_value("height")
+        fps = 15
+        try:
+            rec = Gst.parse_launch(
+                "appsrc name=src format=time is-live=true do-timestamp=false "
+                f"caps=video/x-raw,format=BGRx,width={width},height={height},framerate={fps}/1 ! "
+                "videoconvert ! vp8enc deadline=1 cpu-used=6 ! webmmux ! "
+                "appsink name=out sync=false emit-signals=false"
+            )
+        except Exception as error:
+            fail(describe(error))
+            return
+        src = rec.get_by_name("src")
+        out_sink = rec.get_by_name("out")
+        bus = rec.get_bus()
+        state_ret = rec.set_state(Gst.State.PLAYING)
+        if state_ret == Gst.StateChangeReturn.FAILURE:
+            rec.set_state(Gst.State.NULL)
+            fail("Could not start recording pipeline.")
+            return
+        chunks = []
+        started = time.monotonic()
+        duration = float(seconds)
+        frame_ns = int(1e9 // fps)
+        pushed = [0]
+        cleaned = [False]
+        finishing = [False]
+        handler_ids = []
+
+        def drain_out():
+            while True:
+                sample = out_sink.emit("try-pull-sample", 0)
+                if sample is None:
+                    break
+                buf = sample.get_buffer()
+                if buf and buf.get_size():
+                    chunks.append(buf.extract_dup(0, buf.get_size()))
+
+        def cleanup():
+            if cleaned[0]:
+                return
+            cleaned[0] = True
+            for hid in handler_ids:
+                try:
+                    bus.disconnect(hid)
+                except Exception:
+                    pass
+            handler_ids.clear()
+            try:
+                bus.remove_signal_watch()
+            except Exception:
+                pass
+            try:
+                rec.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            if self.rec_pipeline is rec:
+                self.rec_pipeline = None
+
+        job = {"fail": fail, "cleanup": cleanup}
+        self.rec_pipeline = rec
+        self.pending_record = job
+
+        def abort(reason):
+            if self.pending_record is not job:
+                return
+            self.pending_record = None
+            cleanup()
+            if not self.stopping:
+                fail(reason)
+
+        def on_eos(_bus, _msg):
+            if self.pending_record is not job:
+                return
+            drain_out()
+            self.pending_record = None
+            cleanup()
+            if self.stopping:
+                return
+            payload = b"".join(chunks)
+            if not payload:
+                fail("Recording produced no video data.")
+                return
+            done({"format": "video/webm"}, payload)
+
+        def on_error(_bus, _msg):
+            abort("Recording failed.")
+
+        def on_eos_timeout():
+            if self.pending_record is job:
+                abort("Recording timed out.")
+            return False
+
+        bus.add_signal_watch()
+        handler_ids.append(bus.connect("message::eos", on_eos))
+        handler_ids.append(bus.connect("message::error", on_error))
+
+        def tick():
+            if self.stopping or self.pending_record is not job:
+                cleanup()
+                return False
+            drain_out()
+            if finishing[0]:
+                return False
+            if time.monotonic() - started >= duration:
+                finishing[0] = True
+                src.emit("end-of-stream")
+                GLib.timeout_add(5000, on_eos_timeout)
+                return False
+            try:
+                _, raw = self.frame({})
+                if len(raw) != width * height * 4:
+                    abort("Display size changed during recording.")
+                    return False
+                buf = Gst.Buffer.new_allocate(None, len(raw), None)
+                buf.fill(0, raw)
+                buf.pts = pushed[0] * frame_ns
+                buf.duration = frame_ns
+                pushed[0] += 1
+                flow = src.emit("push-buffer", buf)
+                if flow != Gst.FlowReturn.OK:
+                    abort("Recording pipeline rejected frame.")
+                    return False
+            except Exception as error:
+                abort(describe(error))
+                return False
+            return True
+
+        # Push first frame immediately, then sample at target fps on the GLib loop.
+        if tick():
+            GLib.timeout_add(int(1000 // fps), tick)
+
     def paste(self, _message):
         # The source may have disappeared while Opensky saved the clipboard.
         self.keyboard.active()
@@ -1410,6 +1588,8 @@ COMMANDS = (
     "typable",
     "type",
     "paste",
+    "record",
+    "cancel",
 )
 
 
@@ -1458,6 +1638,13 @@ def main():
             if name == "type":
                 desktop.after_type(message, lambda: emit({"id": number}), fail)
                 return
+            if name == "record":
+                desktop.after_record(
+                    message,
+                    lambda meta, data: emit({"id": number, **meta}, data),
+                    fail,
+                )
+                return
             result = getattr(desktop, name)(message)
             payload = b""
             if isinstance(result, tuple):
@@ -1486,6 +1673,7 @@ def main():
     # Until this arrives, nothing has contacted GNOME and it's safe to kill us.
     emit({"event": "ready"})
     loop.run()
+    desktop.stop_record()
     if desktop.pipeline:
         desktop.pipeline.set_state(Gst.State.NULL)
 

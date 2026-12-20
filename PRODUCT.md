@@ -514,7 +514,7 @@ On a Mac or Windows with multiple displays, choose **Settings → More → Scree
 
 | Rule | What must stay true |
 | --- | --- |
-| **SEE-1** | Opensky shares one screen. The main screen is the default on Mac and Windows. Choosing another lasts until you quit. If the chosen screen goes away, sharing stops until you choose again. GNOME and KDE Plasma use their own screen chooser. |
+| **SEE-1** | Opensky shares one screen. The main screen is the default on Mac and Windows. Choosing another lasts until you quit. If the chosen screen goes away, sharing stops until you choose again. GNOME and KDE Plasma use their own screen chooser; on multi-monitor KDE Plasma, the portal shares the combined workspace. |
 | **SEE-2** | Without a live conversation, a picture goes to the AI only when you ask for something and while that request runs. |
 | **SEE-3** | A live conversation keeps sharing while it listens, even when you’re quiet. Opensky says so before it starts, and Stop ends it. |
 | **SEE-4** | Pictures for the AI are never saved to disk by Opensky. |

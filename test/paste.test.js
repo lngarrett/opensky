@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { paste, MARK } = require("../app/paste");
+const { paste, MARK, SECRET } = require("../app/paste");
 
 const raw = (name) => `electron application/osclipboard;format="${name}"`;
 class ClipboardItem {
@@ -224,6 +224,22 @@ test("report a failed ownership check after paste and restore the other selectio
   );
   assert.deepEqual(clipboard.log, ["write"]);
   assert.deepEqual(await selection.contents(), { "text/plain": "selected" });
+});
+
+test("secret mode marks temporary pastes for Klipper and restores without the hint", async () => {
+  const clipboard = place({ "text/plain": "old" });
+  let seen;
+  await paste("€100", {
+    places: [clipboard],
+    ClipboardItem,
+    secret: true,
+    send: async () => {
+      seen = await clipboard.contents();
+    },
+  });
+  assert.equal(seen["text/plain"], "€100");
+  assert.equal(seen[SECRET], "secret");
+  assert.deepEqual(await clipboard.contents(), { "text/plain": "old" });
 });
 
 test("say so if the clipboard can't be put back", async () => {

@@ -126,7 +126,7 @@ const {
   reviewCount,
 } = require("./controls/review");
 const { paste } = require("./paste");
-const { portalDisplay, portalSingleDisplay, portalSource } = require("./gnome");
+const { portalDisplay, portalWorkspace, portalSource } = require("./gnome");
 const { createShare, WorkScreen } = require("./share");
 const { Login, LOGIN_FLAG } = require("./login");
 const {
@@ -321,12 +321,12 @@ function problem(message) {
 const primary = () => screen.getPrimaryDisplay();
 const workScreen = new WorkScreen(screen);
 const multiple = () => !linux && workScreen.all().length > 1;
-// On GNOME/KDE Plasma the person picks which display to share.
+// On GNOME/KDE Plasma the person picks what to share via the portal.
 const shared = () => {
   if (!driver.gnome) return workScreen.display();
   const displays = screen.getAllDisplays();
   const display = driver.plasma
-    ? portalSingleDisplay(displays, driver.portal.bounds)
+    ? portalWorkspace(displays, driver.portal.bounds, primary())
     : portalDisplay(displays, driver.portal.bounds);
   if (!display)
     throw Error(
@@ -1242,6 +1242,7 @@ const sharing = createShare(async () => {
 });
 function cancel({ keepWarm = true } = {}) {
   browser.cancel();
+  driver.cancel?.();
   // Whisper interrupts at speech onset, before we know the next command.
   guard.reset(numbers.active, { keepWarm });
   disarm();
@@ -1417,6 +1418,7 @@ const media = (kind, arg) =>
     : takeMedia(kind, arg);
 async function takeMedia(kind, arg) {
   if (driver.gnome && kind === "record") shared();
+  if (driver.plasma && kind === "record") return driver.record(arg);
   if (compositor && kind !== "record") {
     const img = await capture();
     if (kind === "zoom") return compositorDetail(img, arg);
@@ -2042,6 +2044,7 @@ async function execute(steps, localOnly, resolveStep, checkCapture) {
         places: [clipboard, clipboard.selection],
         ClipboardItem,
         signal,
+        secret: Boolean(driver.plasma),
         beforeSend: async () => {
           await delay(60);
           await checkKeys();

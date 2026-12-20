@@ -552,6 +552,181 @@ class PlasmaTakeoverTest(unittest.TestCase):
         self.emit.assert_any_call({"event": "closed"})
         self.assertTrue(d.stopping)
 
+    def _make_record_pipeline(self, webm_bytes=b"\x1a\x45\xdf\xa3webm"):
+        rec = Mock()
+        src = Mock()
+        out_sink = Mock()
+        bus = Mock()
+        handlers = {}
+        bus.connect.side_effect = lambda name, fn: (handlers.__setitem__(name, fn), len(handlers))[1]
+        rec.get_bus.return_value = bus
+        rec.get_by_name.side_effect = lambda name: {"src": src, "out": out_sink}[name]
+        rec.set_state.return_value = portal["Gst"].StateChangeReturn.SUCCESS
+        src.emit.return_value = portal["Gst"].FlowReturn.OK
+        sample = Mock()
+        buf = sample.get_buffer.return_value
+        buf.get_size.return_value = len(webm_bytes)
+        buf.extract_dup.return_value = webm_bytes
+        pulled = [False]
+
+        def pull(sig, _timeout):
+            if sig == "try-pull-sample" and not pulled[0]:
+                pulled[0] = True
+                return sample
+            return None
+
+        out_sink.emit.side_effect = pull
+        return rec, src, out_sink, bus, handlers
+
+    def _setup_frame_sample(self, width=2, height=1):
+        sample = Mock()
+        sample.get_caps().get_structure().get_value.side_effect = {
+            "width": width,
+            "height": height,
+        }.get
+        raw = b"\x00" * (width * height * 4)
+        buf = sample.get_buffer.return_value
+        buf.get_size.return_value = len(raw)
+        buf.extract_dup.return_value = raw
+        self.desktop.sample = sample
+        return raw
+
+    def test_record_validates_duration_types_bounds_and_plugins(self):
+        d = self.desktop
+        done, fail = Mock(), Mock()
+        for bad in (0, -1, 16, True, False, float("nan"), float("inf"), "3"):
+            fail.reset_mock()
+            d.after_record({"seconds": bad}, done, fail)
+            fail.assert_called_once()
+            self.assertIn("1 and 15", fail.call_args.args[0])
+            done.assert_not_called()
+
+        fail.reset_mock()
+        with patch.object(portal["Gst"].ElementFactory, "find", return_value=None):
+            d.after_record({"seconds": 3}, done, fail)
+        fail.assert_called_once()
+        self.assertIn("gstreamer1.0-plugins-good", fail.call_args.args[0])
+        done.assert_not_called()
+
+    def test_record_async_eos_success_cancel_error_resize_and_timeout(self):
+        d = self.desktop
+        self._setup_frame_sample(2, 1)
+        scheduled = []
+        portal["GLib"].timeout_add.side_effect = lambda _ms, fn: scheduled.append(fn)
+
+        # Successful async recording: ticks until duration, sends EOS, finishes on bus EOS.
+        rec, src, _out, bus, handlers = self._make_record_pipeline(b"\x1a\x45\xdf\xa3ok")
+        done, fail = Mock(), Mock()
+        with patch.object(portal["Gst"], "parse_launch", return_value=rec), patch.object(
+            portal["Gst"].ElementFactory, "find", return_value=Mock()
+        ):
+            d.after_record({"seconds": 2}, done, fail)
+        self.assertIs(d.rec_pipeline, rec)
+        self.assertEqual(len(scheduled), 1)
+        self.now += 2.1
+        tick_fn = scheduled.pop(0)
+        self.assertFalse(tick_fn())
+        src.emit.assert_any_call("end-of-stream")
+        handlers["message::eos"](bus, Mock())
+        done.assert_called_once_with({"format": "video/webm"}, b"\x1a\x45\xdf\xa3ok")
+        fail.assert_not_called()
+        self.assertIsNone(d.rec_pipeline)
+        rec.set_state.assert_any_call(portal["Gst"].State.NULL)
+
+        # Cancel mid-recording fails cleanly and releases rec_pipeline.
+        scheduled.clear()
+        rec2, _src2, _out2, _bus2, _h2 = self._make_record_pipeline()
+        done2, fail2 = Mock(), Mock()
+        with patch.object(portal["Gst"], "parse_launch", return_value=rec2), patch.object(
+            portal["Gst"].ElementFactory, "find", return_value=Mock()
+        ):
+            d.after_record({"seconds": 5}, done2, fail2)
+        d.cancel({})
+        fail2.assert_called_once_with("Recording stopped.")
+        done2.assert_not_called()
+        self.assertIsNone(d.rec_pipeline)
+        rec2.set_state.assert_any_call(portal["Gst"].State.NULL)
+
+        # GStreamer bus ERROR fails cleanly and cleans up.
+        scheduled.clear()
+        rec3, _src3, _out3, bus3, handlers3 = self._make_record_pipeline()
+        done3, fail3 = Mock(), Mock()
+        with patch.object(portal["Gst"], "parse_launch", return_value=rec3), patch.object(
+            portal["Gst"].ElementFactory, "find", return_value=Mock()
+        ):
+            d.after_record({"seconds": 2}, done3, fail3)
+        handlers3["message::error"](bus3, Mock())
+        fail3.assert_called_once_with("Recording failed.")
+        done3.assert_not_called()
+        self.assertIsNone(d.rec_pipeline)
+
+        # EOS timeout fails closed instead of emitting partial bytes.
+        scheduled.clear()
+        rec4, _src4, _out4, _bus4, _h4 = self._make_record_pipeline(b"\x1a\x45partial")
+        done4, fail4 = Mock(), Mock()
+        with patch.object(portal["Gst"], "parse_launch", return_value=rec4), patch.object(
+            portal["Gst"].ElementFactory, "find", return_value=Mock()
+        ):
+            d.after_record({"seconds": 1}, done4, fail4)
+        self.now += 1.5
+        scheduled.pop(0)()
+        eos_timeout_fn = scheduled.pop(0)
+        eos_timeout_fn()
+        fail4.assert_called_once_with("Recording timed out.")
+        done4.assert_not_called()
+        self.assertIsNone(d.rec_pipeline)
+
+        # Display resize mid-recording aborts cleanly.
+        scheduled.clear()
+        rec5, _src5, _out5, _bus5, _h5 = self._make_record_pipeline()
+        done5, fail5 = Mock(), Mock()
+        with patch.object(portal["Gst"], "parse_launch", return_value=rec5), patch.object(
+            portal["Gst"].ElementFactory, "find", return_value=Mock()
+        ):
+            d.after_record({"seconds": 2}, done5, fail5)
+        self._setup_frame_sample(4, 2)
+        self.assertFalse(scheduled.pop(0)())
+        fail5.assert_called_once_with("Display size changed during recording.")
+        done5.assert_not_called()
+        self.assertIsNone(d.rec_pipeline)
+
+        # PLAYING failure and push-buffer failure both fail cleanly.
+        self._setup_frame_sample(2, 1)
+        rec6, _src6, _out6, _bus6, _h6 = self._make_record_pipeline()
+        rec6.set_state.return_value = portal["Gst"].StateChangeReturn.FAILURE
+        done6, fail6 = Mock(), Mock()
+        with patch.object(portal["Gst"], "parse_launch", return_value=rec6), patch.object(
+            portal["Gst"].ElementFactory, "find", return_value=Mock()
+        ):
+            d.after_record({"seconds": 2}, done6, fail6)
+        fail6.assert_called_once_with("Could not start recording pipeline.")
+        self.assertIsNone(d.rec_pipeline)
+
+        rec7, src7, _out7, _bus7, _h7 = self._make_record_pipeline()
+        src7.emit.return_value = portal["Gst"].FlowReturn.ERROR
+        done7, fail7 = Mock(), Mock()
+        with patch.object(portal["Gst"], "parse_launch", return_value=rec7), patch.object(
+            portal["Gst"].ElementFactory, "find", return_value=Mock()
+        ):
+            d.after_record({"seconds": 2}, done7, fail7)
+        fail7.assert_called_once_with("Recording pipeline rejected frame.")
+        self.assertIsNone(d.rec_pipeline)
+
+        # finish() cleans up an active recording when stopping=True.
+        scheduled.clear()
+        rec8, _src8, _out8, _bus8, _h8 = self._make_record_pipeline()
+        done8, fail8 = Mock(), Mock()
+        with patch.object(portal["Gst"], "parse_launch", return_value=rec8), patch.object(
+            portal["Gst"].ElementFactory, "find", return_value=Mock()
+        ):
+            d.after_record({"seconds": 5}, done8, fail8)
+        d.stopping = True
+        d.finish()
+        self.assertIsNone(d.rec_pipeline)
+        rec8.set_state.assert_any_call(portal["Gst"].State.NULL)
+        done8.assert_not_called()
+        fail8.assert_not_called()
+
 
 class FrameTest(unittest.TestCase):
     def setUp(self):

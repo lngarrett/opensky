@@ -10,6 +10,7 @@ const {
   isPortalWayland,
   portalDisplay,
   portalSingleDisplay,
+  portalWorkspace,
   portalSource,
 } = require("../app/gnome");
 const { linux } = require("../app/linux");
@@ -213,6 +214,101 @@ test("single-display KDE Plasma matches exact, scaled, and unpositioned streams 
   );
 });
 
+test("KDE Plasma workspace matching handles scaled single displays and multi-monitor unions without guessing", () => {
+  const scaledSingle = [
+    {
+      id: 1,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+      scaleFactor: 1,
+    },
+  ];
+  assert.equal(
+    portalWorkspace(scaledSingle, {
+      positioned: true,
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 720,
+    }),
+    scaledSingle[0],
+  );
+  // Reject mismatched aspect ratio on single monitor.
+  assert.equal(
+    portalWorkspace(scaledSingle, {
+      positioned: true,
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 800,
+    }),
+    null,
+  );
+  // Dual-monitor Plasma combined workspace (positioned=false).
+  const dual = [
+    {
+      id: 1,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+      scaleFactor: 1,
+    },
+    {
+      id: 2,
+      bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+      workArea: { x: 1920, y: 0, width: 1920, height: 1080 },
+      scaleFactor: 1,
+    },
+  ];
+  const combined = portalWorkspace(
+    dual,
+    { positioned: false, x: 0, y: 0, width: 3840, height: 1080 },
+    dual[0],
+  );
+  assert(combined && combined.workspace);
+  assert.deepEqual(combined.bounds, { x: 0, y: 0, width: 3840, height: 1080 });
+  assert.deepEqual(combined.workArea, dual[0].workArea);
+  // Uniformly scaled 2x dual workspace (1920x540 for 3840x1080).
+  const scaledCombined = portalWorkspace(
+    dual,
+    { positioned: false, x: 0, y: 0, width: 1920, height: 540 },
+    dual[0],
+  );
+  assert(scaledCombined && scaledCombined.workspace);
+  // Mixed-DPI horizontal workspace (1280x720 @ 1.5x + 1920x1080 @ 1.0x = 3200x1080).
+  const mixedCombined = portalWorkspace(
+    dual,
+    { positioned: false, x: 0, y: 0, width: 3200, height: 1080 },
+    dual[0],
+  );
+  assert(mixedCombined && mixedCombined.workspace);
+  // Reject a single-display stream (1920x1080) or unrelated crop (800x600) on a dual setup.
+  assert.equal(
+    portalWorkspace(
+      dual,
+      { positioned: false, x: 0, y: 0, width: 1920, height: 1080 },
+      dual[0],
+    ),
+    null,
+  );
+  assert.equal(
+    portalWorkspace(
+      dual,
+      { positioned: false, x: 0, y: 0, width: 800, height: 600 },
+      dual[0],
+    ),
+    null,
+  );
+  // Reject an impossible workspace bigger than all displays combined.
+  assert.equal(
+    portalWorkspace(
+      dual,
+      { positioned: false, x: 0, y: 0, width: 9999, height: 1080 },
+      dual[0],
+    ),
+    null,
+  );
+});
+
 test("KDE Plasma maps system apps to KDE equivalents", async () => {
   const { linux, plasmaApps } = require("../app/linux");
   assert.deepEqual(plasmaApps.calculator, ["kcalc"]);
@@ -238,6 +334,53 @@ test("KDE Plasma maps system apps to KDE equivalents", async () => {
   } finally {
     process.env.PATH = prevPath;
   }
+});
+
+test("KDE Plasma PipeWire recording transfers WebM bytes, supports cancel, and rejects invalid payloads", async (t) => {
+  const webm = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02]);
+  const fake = helper({
+    record({ id }, child) {
+      child.say({ id, format: "video/webm", bytes: webm.length }, webm);
+    },
+  });
+  const driver = gnome({ spawn: fake.spawn, plasma: true });
+  t.after(() => driver.close());
+  await driver.open();
+  const data = await driver.record(5);
+  assert.deepEqual(data, webm);
+  assert.deepEqual(fake.sent.at(-1), { id: 2, op: "record", seconds: 5 });
+
+  // Cancel sends an explicit cancel op to abort an in-flight recording.
+  driver.cancel();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fake.sent.at(-1).op, "cancel");
+
+  // Invalid WebM payloads (zero bytes, oversized, unknown format) fail closed.
+  for (const bad of [
+    { format: "video/webm", bytes: 0 },
+    { format: "video/webm", bytes: 256 * 1024 * 1024 + 1 },
+    { format: "video/mp4", bytes: 4 },
+  ]) {
+    const badFake = helper({
+      record({ id }, child) {
+        child.say({ id, ...bad });
+      },
+    });
+    const d = gnome({ spawn: badFake.spawn, plasma: true });
+    await d.open();
+    await assert.rejects(d.record(2), /Invalid KDE Plasma screen frame/);
+    d.close();
+  }
+
+  // Closing mid-recording rejects the pending record promise cleanly.
+  const slowFake = helper({
+    record() {},
+  });
+  const slow = gnome({ spawn: slowFake.spawn, plasma: true });
+  await slow.open();
+  const pending = slow.record(5);
+  slow.close();
+  await assert.rejects(pending, /KDE Plasma screen sharing ended/);
 });
 
 test("the portal checks pointer positions and keyboard layouts before input", (t) => {

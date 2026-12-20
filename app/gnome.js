@@ -94,6 +94,69 @@ function portalSingleDisplay(displays, selected) {
   return null;
 }
 
+// On KDE Plasma, XWayland can report physical pixels for a scaled single
+// monitor, and multi-monitor RemoteDesktop shares the combined workspace with
+// positioned=false. Verify the exact single display or full display union
+// without ever guessing a different screen.
+function portalWorkspace(displays, selected, primary = displays[0]) {
+  const single = portalSingleDisplay(displays, selected);
+  if (single) return single;
+  if (
+    !selected ||
+    displays.length <= 1 ||
+    selected.positioned !== false ||
+    !Number.isFinite(selected.width) ||
+    !Number.isFinite(selected.height) ||
+    selected.width <= 0 ||
+    selected.height <= 0
+  )
+    return null;
+  const minX = Math.min(...displays.map((d) => d.bounds.x));
+  const minY = Math.min(...displays.map((d) => d.bounds.y));
+  const maxX = Math.max(...displays.map((d) => d.bounds.x + d.bounds.width));
+  const maxY = Math.max(...displays.map((d) => d.bounds.y + d.bounds.height));
+  const unionW = maxX - minX;
+  const unionH = maxY - minY;
+  const exactUnion =
+    Math.abs(selected.width - unionW) <= 2 &&
+    Math.abs(selected.height - unionH) <= 2;
+  const ratioW = unionW / selected.width;
+  const ratioH = unionH / selected.height;
+  // Uniformly scaled workspace union (e.g. 2x scaling on all monitors).
+  const uniformScaledUnion =
+    ratioW >= 1 &&
+    ratioW <= 4 &&
+    ratioH >= 1 &&
+    ratioH <= 4 &&
+    Math.abs(ratioW - ratioH) < 0.08;
+  // Mixed-DPI horizontal or vertical union where XWayland reports physical
+  // bounds and KWin reports logical workspace bounds larger than any one display.
+  const maxSingleW = Math.max(...displays.map((d) => d.bounds.width));
+  const maxSingleH = Math.max(...displays.map((d) => d.bounds.height));
+  const mixedHorizontal =
+    unionW > maxSingleW &&
+    selected.width > maxSingleW &&
+    selected.width <= unionW &&
+    selected.height <= unionH &&
+    selected.height >= unionH / 4;
+  const mixedVertical =
+    unionH > maxSingleH &&
+    selected.height > maxSingleH &&
+    selected.height <= unionH &&
+    selected.width <= unionW &&
+    selected.width >= unionW / 4;
+  if (exactUnion || uniformScaledUnion || mixedHorizontal || mixedVertical) {
+    const anchor = primary || displays[0];
+    return {
+      ...anchor,
+      bounds: { x: minX, y: minY, width: unionW, height: unionH },
+      workArea: anchor.workArea || anchor.bounds,
+      workspace: true,
+    };
+  }
+  return null;
+}
+
 function portalSource(sources, displays, selected) {
   const display = portalDisplay(displays, selected);
   if (!display || !Number.isSafeInteger(display.id) || display.id < 0)
@@ -228,14 +291,19 @@ class Portal {
           chunks = [data.subarray(end + 1)];
           size = chunks[0].length;
           if ("bytes" in message) {
-            const { width, height, bytes } = message;
-            if (
-              ![width, height, bytes].every(Number.isSafeInteger) ||
-              width < 1 ||
-              height < 1 ||
-              bytes !== width * height * 4 ||
-              bytes > 256 * 1024 * 1024
-            )
+            const { width, height, bytes, format } = message;
+            const validVideo =
+              format === "video/webm" &&
+              Number.isSafeInteger(bytes) &&
+              bytes >= 1 &&
+              bytes <= 256 * 1024 * 1024;
+            const validFrame =
+              [width, height, bytes].every(Number.isSafeInteger) &&
+              width >= 1 &&
+              height >= 1 &&
+              bytes === width * height * 4 &&
+              bytes <= 256 * 1024 * 1024;
+            if (!validVideo && !validFrame)
               return ended("Invalid " + this.desktop + " screen frame.");
             header = message;
           } else if (message.event === "ready") connected();
@@ -336,6 +404,9 @@ function gnome(options) {
     open: () => portal.open(),
     ready: () => Boolean(portal.bounds),
     close: () => portal.close(),
+    cancel() {
+      if (portal.child && portal.bounds) portal.send("cancel").catch(() => {});
+    },
     // Ignore the key or click that started the command.
     async release() {
       portal.touched = false;
@@ -353,6 +424,7 @@ function gnome(options) {
     },
     // Raw BGRA pixels. There is no image to compress or decode on the way.
     screenshot: () => portal.call("frame"),
+    record: async (seconds) => (await portal.call("record", { seconds })).image,
     async move({ x, y }) {
       if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y))
         throw Error("Invalid pointer coordinates.");
@@ -388,6 +460,7 @@ module.exports = {
   isPortalWayland,
   portalDisplay,
   portalSingleDisplay,
+  portalWorkspace,
   portalSource,
   Portal,
 };

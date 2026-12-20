@@ -4,6 +4,7 @@ const { setTimeout: delay } = require("node:timers/promises");
 
 const raw = (name) => `electron application/osclipboard;format="${name}"`;
 const MARK = raw("application/x-opensky-paste");
+const SECRET = raw("x-kde-passwordManagerHint");
 // The desktop adds these to every copy. They aren't part of the contents.
 const bookkeeping = new Set(
   ["TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS"].map(raw),
@@ -63,7 +64,7 @@ async function owns(place, token) {
 
 async function paste(
   text,
-  { places, ClipboardItem, beforeSend, send, signal, limit },
+  { places, ClipboardItem, beforeSend, send, signal, limit, secret = false },
 ) {
   let saved;
   signal?.throwIfAborted();
@@ -84,12 +85,13 @@ async function paste(
   try {
     for (const place of places) {
       signal?.throwIfAborted();
-      await place.write([
-        new ClipboardItem({
-          "text/plain": text,
-          [MARK]: new Blob([token]),
-        }),
-      ]);
+      const item = {
+        "text/plain": text,
+        [MARK]: new Blob([token]),
+      };
+      // Tell KDE Klipper not to keep Opensky's temporary paste in history.
+      if (secret) item[SECRET] = new Blob(["secret"]);
+      await place.write([new ClipboardItem(item)]);
     }
     signal?.throwIfAborted();
     await beforeSend?.();
@@ -119,4 +121,4 @@ async function paste(
   }
   if (!restored) throw Error("Couldn’t put your clipboard back.");
 }
-module.exports = { paste, MARK };
+module.exports = { paste, MARK, SECRET };

@@ -98,6 +98,8 @@ Opensky uses KDE’s desktop portal (`xdg-desktop-portal-kde`) and PipeWire, wit
 
 **Take back control.** Move the mouse, click or press any key while Opensky works. Opensky uses KWin’s `ext_idle_notifier_v1` v2 input-only idle notifications (ignoring video idle inhibitors) and synchronizes each keystroke so manual typing pauses immediately even during long continuous text entry. If `ext_idle_notifier_v1` v2 or your active keyboard layout (`org.kde.keyboard` / `kxkbrc`) cannot be verified, Opensky fails closed and pauses rather than guessing.
 
+**Clipboard and recording.** When pasting characters outside your active keyboard layout, Opensky marks the temporary clipboard entry with `x-kde-passwordManagerHint` so Klipper does not keep it in clipboard history, then restores your previous clipboard. Screen recording (`record 5`) reuses the already-approved PipeWire stream (requiring `gstreamer1.0-plugins-good` for WebM encoding) without opening a second portal prompt.
+
 ## niri and Sway
 
 This experimental mode accepts `scroll`, `screenshot`, `open` and `label` in the bar on **one active display**. It skips connection setup, automatic listening and model requests. Quit any running copy of Opensky first.
